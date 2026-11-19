@@ -1,0 +1,493 @@
+### Liveness — process running (no DB)
+GET {{baseUrl}}/healthz
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:22:00 GMT
+Content-Length: 41
+
+{
+  "service": "mr-store-api",
+  "status": "ok"
+}
+### Readiness — DB reachable via PgBouncer
+GET {{baseUrl}}/readyz
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:22:10 GMT
+Content-Length: 78
+
+{
+  "db_acquired_conns": 0,
+  "db_idle_conns": 2,
+  "db_total_conns": 2,
+  "status": "ready"
+}
+### List audit (all)
+GET {{baseUrl}}{{apiVersion}}/platform/audit
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:01 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — filter by action
+GET {{baseUrl}}{{apiVersion}}/platform/audit?action=company.create
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:05 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — filter by entity type
+GET {{baseUrl}}{{apiVersion}}/platform/audit?entity_type=company
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:12 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — paginated
+GET {{baseUrl}}{{apiVersion}}/platform/audit?limit=10&offset=0
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:21 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 10,
+  "offset": 0,
+  "total": 0
+}
+### List all platform roles
+GET {{baseUrl}}{{apiVersion}}/platform/admin-roles
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:29 GMT
+Content-Length: 894
+
+{
+  "data": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "super_admin",
+      "level": 0,
+      "type": 4,
+      "is_system_role": true,
+      "description": "Full platform access; only one",
+      "permission_count": 15
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "name": "operations",
+      "level": 100,
+      "type": 2,
+      "is_system_role": true,
+      "description": "Day-to-day operations",
+      "permission_count": 13
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000004",
+      "name": "billing",
+      "level": 500,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Billing + subscriptions",
+      "permission_count": 5
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "name": "support",
+      "level": 500,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Read-only companies + revoke devices",
+      "permission_count": 4
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000005",
+      "name": "read_only",
+      "level": 900,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Read-only across the platform",
+      "permission_count": 3
+    }
+  ],
+  "success": true
+}
+### List admins (default limit 20)
+GET {{baseUrl}}{{apiVersion}}/platform/admins
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:37 GMT
+Content-Length: 431
+
+{
+  "data": {
+    "items": [
+      {
+        "id": "edae4002-730c-437a-9f81-ecfb64a72bf3",
+        "username": "superadmin",
+        "full_name": "Platform Administrator",
+        "phone": "+917206583437",
+        "role": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": "super_admin",
+          "type": 4
+        },
+        "is_active": true,
+        "created_at": "2026-11-16T12:19:02.53973+05:30",
+        "updated_at": "2026-11-16T12:19:02.53973+05:30"
+      }
+    ],
+    "total": 1,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### List admins — search
+GET {{baseUrl}}{{apiVersion}}/platform/admins?search=ops
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:47 GMT
+Content-Length: 107
+
+{
+  "data": {
+    "items": [],
+    "total": 0,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### List admins — filter by role
+GET {{baseUrl}}{{apiVersion}}/platform/admins?role_id={{operationsRoleId}}
+Authorization: {{auth}}
+### Liveness — process running (no DB)
+GET {{baseUrl}}/healthz
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:22:00 GMT
+Content-Length: 41
+
+{
+  "service": "mr-store-api",
+  "status": "ok"
+}
+### Readiness — DB reachable via PgBouncer
+GET {{baseUrl}}/readyz
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:22:10 GMT
+Content-Length: 78
+
+{
+  "db_acquired_conns": 0,
+  "db_idle_conns": 2,
+  "db_total_conns": 2,
+  "status": "ready"
+}
+### List audit (all)
+GET {{baseUrl}}{{apiVersion}}/platform/audit
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:01 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — filter by action
+GET {{baseUrl}}{{apiVersion}}/platform/audit?action=company.create
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:05 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — filter by entity type
+GET {{baseUrl}}{{apiVersion}}/platform/audit?entity_type=company
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:12 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 50,
+  "offset": 0,
+  "total": 0
+}
+### List audit — paginated
+GET {{baseUrl}}{{apiVersion}}/platform/audit?limit=10&offset=0
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:21 GMT
+Content-Length: 45
+
+{
+  "items": [],
+  "limit": 10,
+  "offset": 0,
+  "total": 0
+}
+### List all platform roles
+GET {{baseUrl}}{{apiVersion}}/platform/admin-roles
+Authorization: {{auth}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:29 GMT
+Content-Length: 894
+
+{
+  "data": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "super_admin",
+      "level": 0,
+      "type": 4,
+      "is_system_role": true,
+      "description": "Full platform access; only one",
+      "permission_count": 15
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "name": "operations",
+      "level": 100,
+      "type": 2,
+      "is_system_role": true,
+      "description": "Day-to-day operations",
+      "permission_count": 13
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000004",
+      "name": "billing",
+      "level": 500,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Billing + subscriptions",
+      "permission_count": 5
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "name": "support",
+      "level": 500,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Read-only companies + revoke devices",
+      "permission_count": 4
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000005",
+      "name": "read_only",
+      "level": 900,
+      "type": 1,
+      "is_system_role": true,
+      "description": "Read-only across the platform",
+      "permission_count": 3
+    }
+  ],
+  "success": true
+}
+### List admins (default limit 20)
+GET {{baseUrl}}{{apiVersion}}/platform/admins
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:37 GMT
+Content-Length: 431
+
+{
+  "data": {
+    "items": [
+      {
+        "id": "edae4002-730c-437a-9f81-ecfb64a72bf3",
+        "username": "superadmin",
+        "full_name": "Platform Administrator",
+        "phone": "+917206583437",
+        "role": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": "super_admin",
+          "type": 4
+        },
+        "is_active": true,
+        "created_at": "2026-11-16T12:19:02.53973+05:30",
+        "updated_at": "2026-11-16T12:19:02.53973+05:30"
+      }
+    ],
+    "total": 1,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### List admins — search
+GET {{baseUrl}}{{apiVersion}}/platform/admins?search=ops
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:25:47 GMT
+Content-Length: 107
+
+{
+  "data": {
+    "items": [],
+    "total": 0,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### List admins — filter by role
+GET {{baseUrl}}{{apiVersion}}/platform/admins?role_id={{operationsRoleId}}
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:26:19 GMT
+Content-Length: 107
+
+{
+  "data": {
+    "items": [],
+    "total": 0,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### List admins — filter by active status
+GET {{baseUrl}}{{apiVersion}}/platform/admins?is_active=true
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:26:25 GMT
+Content-Length: 431
+
+{
+  "data": {
+    "items": [
+      {
+        "id": "edae4002-730c-437a-9f81-ecfb64a72bf3",
+        "username": "superadmin",
+        "full_name": "Platform Administrator",
+        "phone": "+917206583437",
+        "role": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": "super_admin",
+          "type": 4
+        },
+        "is_active": true,
+        "created_at": "2026-11-16T12:19:02.53973+05:30",
+        "updated_at": "2026-11-16T12:19:02.53973+05:30"
+      }
+    ],
+    "total": 1,
+    "limit": 20,
+    "offset": 0,
+    "has_next": false,
+    "has_previous": false
+  },
+  "success": true
+}
+### Get admin by ID (replace UUID)
+GET {{baseUrl}}{{apiVersion}}/platform/admins/edae4002-730c-437a-9f81-ecfb64a72bf3
+Authorization: {{auth}}
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:27:20 GMT
+Content-Length: 349
+
+{
+  "data": {
+    "id": "edae4002-730c-437a-9f81-ecfb64a72bf3",
+    "username": "superadmin",
+    "full_name": "Platform Administrator",
+    "phone": "+917206583437",
+    "role": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "super_admin",
+      "type": 4
+    },
+    "is_active": true,
+    "created_at": "2026-11-16T12:19:02.53973+05:30",
+    "updated_at": "2026-11-16T12:19:02.53973+05:30"
+  },
+  "success": true
+}
+### Create admin — operations role
+POST {{baseUrl}}{{apiVersion}}/platform/admins
+Authorization: {{auth}}
+Content-Type: {{contentType}}
+X-Idempotency-Key: create-ops1-{{$guid}}
+
+{
+  "username": "ops1",
+  "full_name": "Ops Person",
+  "phone": "+919876543210",
+  "admin_role_id": "{{operationsRoleId}}"
+}
+HTTP/1.1 500 Internal Server Error
+Content-Type: application/json
+Date: Mon, 16 Nov 2026 08:28:01 GMT
+Content-Length: 93
+
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "message": "an unexpected error occurred"
+  },
+  "success": false
+}

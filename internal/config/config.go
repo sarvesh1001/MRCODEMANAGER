@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,6 +23,7 @@ type Config struct {
 	LogLevel  string
 	LogFormat string
 	HTTPAddr  string
+	Razorpay  RazorpayConfig
 
 	Server       ServerConfig
 	DB           DBConfig
@@ -33,6 +36,11 @@ type Config struct {
 	FCM          FCMConfig
 	RateLimiting RateLimitingConfig
 	Security     SecurityConfig
+}
+type RazorpayConfig struct {
+	KeyID         string
+	KeySecret     string
+	WebhookSecret string
 }
 
 // ============================================================
@@ -62,7 +70,6 @@ type DBConfig struct {
 	StatementTimeout  time.Duration
 }
 
-// DSN builds the Postgres connection string. Used by db.NewClient.
 func (d DBConfig) DSN() string {
 	return fmt.Sprintf(
 		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
@@ -98,16 +105,18 @@ type OTPConfig struct {
 
 type EncryptionConfig struct {
 	MasterKey string // base64-encoded, 32 bytes for AES-256
+	HMACKey   string // base64-encoded, 32 bytes for HMAC-SHA256
+	KeyID     string // UUID, identifies master key version
 }
 
 type StorageConfig struct {
-	Provider  string // "s3" or "r2"
+	Provider  string
 	Endpoint  string
 	Region    string
 	Bucket    string
 	AccessKey string
 	SecretKey string
-	PublicURL string // signed URL base (empty = generate presigned on demand)
+	PublicURL string
 }
 
 type EmailConfig struct {
@@ -121,7 +130,7 @@ type EmailConfig struct {
 
 type FCMConfig struct {
 	ProjectID       string
-	CredentialsJSON string // raw JSON, or path to file
+	CredentialsJSON string
 	Enabled         bool
 }
 
@@ -138,7 +147,7 @@ type SecurityConfig struct {
 }
 
 // ============================================================
-// Package state — singleton, load once
+// Singleton
 // ============================================================
 
 var (
@@ -147,9 +156,6 @@ var (
 	cfgErr error
 )
 
-// Load returns the singleton config. The first call does the actual work;
-// subsequent calls return the same instance (or the same error if the first
-// call failed). Safe for concurrent use.
 func Load() (*Config, error) {
 	once.Do(func() {
 		cfg, cfgErr = load()
@@ -161,17 +167,20 @@ func load() (*Config, error) {
 	environment := getEnv("APP_ENV", "development")
 	isDev := environment == "development"
 
-	// Load .env only in development — prod uses the deployment's env vars.
 	if isDev {
-		_ = godotenv.Load() // silently no-ops if .env doesn't exist
+		_ = godotenv.Load()
 	}
 
 	logLevel := getEnv("LOG_LEVEL", "info")
 	logFormat := getEnv("LOG_FORMAT", ifString(isDev, "console", "json"))
 
-	// Initialize structured logger BEFORE building config so any warning
-	// emitted during load() uses the right level and format.
 	initLogger(logLevel, logFormat)
+
+	// Load encryption config first — errors here are fatal
+	encryptionCfg, err := loadEncryption(isDev)
+	if err != nil {
+		return nil, fmt.Errorf("encryption config: %w", err)
+	}
 
 	cfg := &Config{
 		Env:       environment,
@@ -202,13 +211,10 @@ func load() (*Config, error) {
 			StatementTimeout:  getEnvAsDuration("DB_STATEMENT_TIMEOUT", 5*time.Second),
 		},
 
-		JWT:  loadJWTConfig(isDev),
-		MPIN: loadMPINConfig(isDev),
-		OTP:  loadOTPConfig(isDev),
-
-		Encryption: EncryptionConfig{
-			MasterKey: getSecureEnv("ENCRYPTION_MASTER_KEY", ""),
-		},
+		JWT:        loadJWTConfig(isDev),
+		MPIN:       loadMPINConfig(isDev),
+		OTP:        loadOTPConfig(isDev),
+		Encryption: encryptionCfg,
 
 		Storage: StorageConfig{
 			Provider:  getEnv("STORAGE_PROVIDER", "s3"),
@@ -218,6 +224,11 @@ func load() (*Config, error) {
 			AccessKey: getSecureEnv("STORAGE_ACCESS_KEY", ""),
 			SecretKey: getSecureEnv("STORAGE_SECRET_KEY", ""),
 			PublicURL: getEnv("STORAGE_PUBLIC_URL", ""),
+		},
+		Razorpay: RazorpayConfig{
+			KeyID:         getEnv("RAZORPAY_KEY_ID", ""),
+			KeySecret:     getSecureEnv("RAZORPAY_KEY_SECRET", ""),
+			WebhookSecret: getSecureEnv("RAZORPAY_WEBHOOK_SECRET", ""),
 		},
 
 		Email: EmailConfig{
@@ -267,14 +278,14 @@ func load() (*Config, error) {
 }
 
 // ============================================================
-// Sub-loaders with env-specific defaults
+// Sub-loaders
 // ============================================================
 
 func loadJWTConfig(isDev bool) JWTConfig {
 	return JWTConfig{
 		Secret:     getSecureEnv("JWT_SECRET", ifString(isDev, "dev-insecure-jwt-secret-do-not-use-in-prod", "")),
 		AccessTTL:  getEnvAsDuration("JWT_ACCESS_TTL", 15*time.Minute),
-		RefreshTTL: getEnvAsDuration("JWT_REFRESH_TTL", 168*time.Hour), // 7 days
+		RefreshTTL: getEnvAsDuration("JWT_REFRESH_TTL", 168*time.Hour),
 	}
 }
 
@@ -302,8 +313,42 @@ func loadOTPConfig(isDev bool) OTPConfig {
 	}
 }
 
+// loadEncryption — dev uses deterministic fallback keys so data survives restarts.
+// Production requires real keys. Hard failure in prod if missing.
+func loadEncryption(isDev bool) (EncryptionConfig, error) {
+	masterKey := getSecureEnv("ENCRYPTION_MASTER_KEY", "")
+	hmacKey := getSecureEnv("ENCRYPTION_HMAC_KEY", "")
+	keyID := getEnv("ENCRYPTION_KEY_ID", "00000000-0000-0000-0000-000000000001")
+
+	if isDev {
+		if masterKey == "" {
+			h := sha256.Sum256([]byte("mr-store-dev-master-key-CHANGE-IN-PROD"))
+			masterKey = base64.StdEncoding.EncodeToString(h[:])
+			slog.Warn("using DEV default master key — set ENCRYPTION_MASTER_KEY in .env")
+		}
+		if hmacKey == "" {
+			h := sha256.Sum256([]byte("mr-store-dev-hmac-key-CHANGE-IN-PROD"))
+			hmacKey = base64.StdEncoding.EncodeToString(h[:])
+			slog.Warn("using DEV default HMAC key — set ENCRYPTION_HMAC_KEY in .env")
+		}
+	} else {
+		if masterKey == "" {
+			return EncryptionConfig{}, fmt.Errorf("ENCRYPTION_MASTER_KEY is required in production")
+		}
+		if hmacKey == "" {
+			return EncryptionConfig{}, fmt.Errorf("ENCRYPTION_HMAC_KEY is required in production")
+		}
+	}
+
+	return EncryptionConfig{
+		MasterKey: masterKey,
+		HMACKey:   hmacKey,
+		KeyID:     keyID,
+	}, nil
+}
+
 // ============================================================
-// Logger initialization (used by load(), so it's set before any log call)
+// Logger init
 // ============================================================
 
 func initLogger(level, format string) {
@@ -327,19 +372,13 @@ func initLogger(level, format string) {
 }
 
 // ============================================================
-// Validation — production-only warnings + hard failures
+// Validation
 // ============================================================
 
 func validateConfig(c *Config) {
 	if c.IsProduction() {
 		if len(c.JWT.Secret) < 32 {
 			slog.Warn("JWT_SECRET shorter than 32 chars — weak in production")
-		}
-		if c.JWT.Secret == "" || c.JWT.Secret == "dev-insecure-jwt-secret-do-not-use-in-prod" {
-			slog.Warn("JWT_SECRET using dev default in production — set a real value")
-		}
-		if c.Encryption.MasterKey == "" {
-			slog.Warn("ENCRYPTION_MASTER_KEY not set — OTP and MPIN storage will fail")
 		}
 		if c.OTP.SMSEnabled && c.OTP.SMSAPIKey == "" {
 			slog.Warn("SMS_ENABLED=true but SMS_API_KEY is empty")
@@ -361,7 +400,6 @@ func validateConfig(c *Config) {
 		}
 	}
 
-	// Hard failures — these break the app either way
 	if c.DB.Port <= 0 || c.DB.Port > 65535 {
 		panic(fmt.Sprintf("DB_PORT out of range: %d", c.DB.Port))
 	}
@@ -399,9 +437,6 @@ func mustEnv(key string) string {
 	return v
 }
 
-// getSecureEnv is the same as getEnv, but emits a warning in production when
-// a value is missing or matches a well-known dev default. KMS-backed secrets
-// are a v2 feature.
 func getSecureEnv(key, defaultValue string) string {
 	v := getEnv(key, "")
 	if v == "" {
@@ -448,7 +483,7 @@ func getEnvAsSlice(key string, defaultValue []string, sep string) []string {
 }
 
 // ============================================================
-// Conditional helpers — keep env-specific defaults readable
+// Conditional helpers
 // ============================================================
 
 func ifInt(cond bool, a, b int) int {
@@ -466,13 +501,6 @@ func ifString(cond bool, a, b string) string {
 }
 
 func ifDuration(cond bool, a, b time.Duration) time.Duration {
-	if cond {
-		return a
-	}
-	return b
-}
-
-func ifBool(cond bool, a, b bool) bool {
 	if cond {
 		return a
 	}

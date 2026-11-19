@@ -4,7 +4,7 @@
         dev psql pgb
 
 run:
-	@set -a && . ./.env && set +a && go run ./cmd/api
+	go run ./cmd/api
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/api ./cmd/api
@@ -51,7 +51,7 @@ migrate-status:
 	migrate -path ./migrations -database "$(MIGRATE_DSN)" version
 
 dev: up migrate-up
-	@set -a && . ./.env && set +a && go run ./cmd/api
+	go run ./cmd/api
 
 psql:
 	docker exec -it mr-store-postgres psql -U mrstore -d mrstore_dev

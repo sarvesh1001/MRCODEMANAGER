@@ -33,6 +33,7 @@ func run() error {
 		return err
 	}
 	defer f.Close()
+	f.StartExpiryWorker() // ← new line, after New, before router
 
 	// ── Server ─────────────────────────────────────────────────────────────
 	srv := server.New(f.Config().HTTPAddr, f.Router())

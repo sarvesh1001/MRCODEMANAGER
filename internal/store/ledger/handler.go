@@ -1,0 +1,254 @@
+package ledger
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
+	"github.com/bhavikachhabra/mr-store-manager/internal/handler"
+)
+
+type Handler struct {
+	*handler.Base
+	svc *Service
+}
+
+func NewHandler(svc *Service) *Handler {
+	return &Handler{Base: &handler.Base{}, svc: svc}
+}
+
+func (h *Handler) Opening(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req ReceiveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Opening(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Receive(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req ReceiveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Receive(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Issue(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req IssueRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Issue(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Return(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req ReturnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Return(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Adjust(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req AdjustRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Adjust(r.Context(), lc.LocationID, req, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Transfer(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req TransferRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Transfer(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) Reverse(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	id, ok := h.UUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	out, err := h.svc.Reverse(r.Context(), lc.LocationID, id, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", out)
+}
+
+func (h *Handler) ListBalances(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		id := lc.LocationID
+		godownPtr = &id
+	}
+	search := h.QueryString(r, "q", "")
+	lowOnly := r.URL.Query().Get("low_only") == "true"
+	items, err := h.svc.ListBalances(r.Context(), actor.CompanyID, godownPtr, search, lowOnly)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
+}
+
+func (h *Handler) ListLowStock(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		id := lc.LocationID
+		godownPtr = &id
+	}
+	items, err := h.svc.ListLowStock(r.Context(), actor.CompanyID, godownPtr)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
+}
+
+func (h *Handler) ListReorderRules(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		id := lc.LocationID
+		godownPtr = &id
+	}
+	rules, err := h.svc.ListReorderRules(r.Context(), actor.CompanyID, godownPtr, h.QueryUUIDPtr(r, "item_id"))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, rules)
+}
+
+func (h *Handler) UpsertReorderRule(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var req UpsertReorderRuleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	rule, err := h.svc.UpsertReorderRule(r.Context(), lc.LocationID, req, actor)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, rule)
+}
+
+func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		id := lc.LocationID
+		godownPtr = &id
+	}
+
+	limit := h.QueryInt(r, "limit", 50)
+	offset := h.QueryInt(r, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+
+	var fromPtr, toPtr *time.Time
+	if v := r.URL.Query().Get("from"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			h.FailMsg(w, http.StatusBadRequest, "INVALID_FROM", "from must be RFC3339")
+			return
+		}
+		fromPtr = &t
+	}
+	if v := r.URL.Query().Get("to"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			h.FailMsg(w, http.StatusBadRequest, "INVALID_TO", "to must be RFC3339")
+			return
+		}
+		toPtr = &t
+	}
+
+	f := ListTransactionsFilter{
+		GodownID: godownPtr,
+		ItemID:   h.QueryUUIDPtr(r, "item_id"),
+		TxnType:  h.QueryString(r, "txn_type", ""),
+		BatchNo:  h.QueryString(r, "batch_no", ""),
+		From:     fromPtr,
+		To:       toPtr,
+		Limit:    limit,
+		Offset:   offset,
+	}
+	items, total, err := h.svc.ListTransactions(r.Context(), actor, f)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, ListTransactionsResponse{
+		Items:       items,
+		Total:       total,
+		Limit:       limit,
+		Offset:      offset,
+		HasNext:     int64(offset+limit) < total,
+		HasPrevious: offset > 0,
+	})
+}
