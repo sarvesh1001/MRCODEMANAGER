@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,14 +19,16 @@ import (
 )
 
 type PaymentService struct {
-	db        *db.Client
-	invRepo   *InvoiceRepository
-	payRepo   *PaymentRepository
-	subRepo   *SubscriptionRepository
-	planRepo  *PlanRepository
-	couponSvc *CouponService
-	audit     *audit.Service
-	log       *slog.Logger
+	db           *db.Client
+	invRepo      *InvoiceRepository
+	payRepo      *PaymentRepository
+	subRepo      *SubscriptionRepository
+	planRepo     *PlanRepository
+	couponSvc    *CouponService
+	audit        *audit.Service
+	rzpKeyID     string
+	rzpKeySecret string
+	log          *slog.Logger
 }
 
 func NewPaymentService(
@@ -48,6 +51,11 @@ func NewPaymentService(
 		audit:     auditSvc,
 		log:       log,
 	}
+}
+
+func (s *PaymentService) SetRazorpayKeys(keyID, keySecret string) {
+	s.rzpKeyID = strings.TrimSpace(keyID)
+	s.rzpKeySecret = strings.TrimSpace(keySecret)
 }
 
 type CreateInvoiceInput struct {
@@ -294,7 +302,7 @@ func (s *PaymentService) RecordManualPayment(
 		}
 
 		if in.RenewSubscription {
-			if err := s.activateOrExtendSubInTx(ctx, tx, in.CompanyID, pay.PaymentID, in.Amount, ActorAdmin, &adminID); err != nil {
+			if err := s.activateOrExtendSubInTx(ctx, tx, in.CompanyID, pay.PaymentID, in.Amount, ActorAdmin, &adminID, in.InvoiceID); err != nil {
 				return err
 			}
 		}
@@ -372,8 +380,237 @@ func (s *PaymentService) RefundPayment(
 	return rf, err
 }
 
-// activateOrExtendSubInTx activates or renews the company's current active/trialing/past_due
-// subscription upon successful payment, clearing any scheduled cancellation or grace period.
+// ============================================================
+// Razorpay Checkout
+// ============================================================
+
+func (s *PaymentService) CreateRazorpayCheckout(
+	ctx context.Context,
+	companyID int64,
+	req StoreCheckoutRequest,
+	actor auth.Actor,
+	ip, ua string,
+) (*StoreCheckoutResponse, error) {
+	pc := PlanCode(strings.TrimSpace(req.PlanCode))
+	if pc != PlanStore && pc != PlanStorePro {
+		return nil, apperr.Validation("INVALID_PLAN", "plan_code must be store or store_pro")
+	}
+	cycle := BillingCycle(strings.TrimSpace(req.BillingCycle))
+	if cycle == "" {
+		cycle = CycleMonthly
+	}
+	if !cycle.Valid() {
+		return nil, apperr.Validation("INVALID_BILLING_CYCLE", "billing_cycle must be monthly or yearly")
+	}
+
+	var (
+		planName     string
+		monthlyPrice float64
+		yearlyPrice  float64
+		companyUUID  uuid.UUID
+	)
+	if err := s.db.DBTX().QueryRow(ctx, `
+		SELECT name, price_monthly_inr, price_yearly_inr
+		FROM plans
+		WHERE code = $1 AND is_active = true
+	`, string(pc)).Scan(&planName, &monthlyPrice, &yearlyPrice); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPlanNotFound
+		}
+		return nil, err
+	}
+	if err := s.db.DBTX().QueryRow(ctx, `
+		SELECT company_uuid FROM companies WHERE id = $1
+	`, companyID).Scan(&companyUUID); err != nil {
+		return nil, ErrCompanyNotFound
+	}
+
+	baseAmount := monthlyPrice
+	if cycle == CycleYearly {
+		baseAmount = yearlyPrice
+	}
+
+	var subID *uuid.UUID
+	if sub, err := s.subRepo.GetActiveByCompanyID(ctx, s.db.DBTX(), companyID); err == nil {
+		subID = &sub.SubscriptionID
+	}
+
+	now := time.Now().UTC()
+	pEnd := now.AddDate(0, 0, cycle.Days())
+	desc := fmt.Sprintf("%s (%s)", planName, string(cycle))
+	exempt := TaxExempt
+
+	inv, _, err := s.CreateInvoice(ctx, CreateInvoiceInput{
+		CompanyID:      companyID,
+		SubscriptionID: subID,
+		PlanCode:       &pc,
+		BillingCycle:   cycle,
+		Description:    desc,
+		Subtotal:       baseAmount,
+		CouponCode:     strings.TrimSpace(req.CouponCode),
+		TaxRate:        0,
+		TaxType:        &exempt,
+		PeriodStart:    &now,
+		PeriodEnd:      &pEnd,
+		DueDays:        1,
+		IssueNow:       true,
+	}, actor, ip, ua)
+	if err != nil {
+		return nil, err
+	}
+
+	// 100% coupon discount — activate immediately without calling Razorpay
+	if inv.Total <= 0 {
+		if err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+			if err := s.invRepo.MarkPaid(ctx, tx, inv.InvoiceID, now); err != nil {
+				return err
+			}
+			return s.activateOrExtendSubInTx(ctx, tx, companyID, uuid.Nil, 0, ActorCustomer, &actor.UserID, &inv.InvoiceID)
+		}); err != nil {
+			return nil, err
+		}
+		return &StoreCheckoutResponse{
+			FreeActivation: true,
+			AmountPaise:    0,
+			Currency:       "INR",
+			InvoiceID:      inv.InvoiceID,
+			InvoiceNumber:  inv.InvoiceNumber,
+			PlanCode:       string(pc),
+			BillingCycle:   string(cycle),
+			Subtotal:       inv.Subtotal,
+			DiscountAmount: inv.DiscountAmount,
+			TaxAmount:      inv.TaxAmount,
+			Total:          inv.Total,
+		}, nil
+	}
+
+	if s.rzpKeyID == "" || s.rzpKeySecret == "" {
+		return nil, apperr.Validation("RAZORPAY_NOT_CONFIGURED", "Razorpay payment gateway keys are not configured on server")
+	}
+
+	amountPaise := int64(math.Round(inv.Total * 100))
+	order, err := createRazorpayOrder(ctx, s.rzpKeyID, s.rzpKeySecret, amountPaise, "INR", inv.InvoiceNumber, map[string]string{
+		"company_id":    fmt.Sprintf("%d", companyID),
+		"company_uuid":  companyUUID.String(),
+		"invoice_id":    inv.InvoiceID.String(),
+		"plan_code":     string(pc),
+		"billing_cycle": string(cycle),
+	})
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+
+	gw := GatewayRazorpay
+	if _, err := s.payRepo.Create(ctx, s.db.DBTX(), CreatePaymentParams{
+		CompanyID:      companyID,
+		InvoiceID:      &inv.InvoiceID,
+		Amount:         inv.Total,
+		Currency:       "INR",
+		Status:         PaymentCreated,
+		Gateway:        &gw,
+		GatewayOrderID: &order.ID,
+		InitiatedAt:    now,
+	}); err != nil {
+		return nil, err
+	}
+
+	return &StoreCheckoutResponse{
+		KeyID:          s.rzpKeyID,
+		OrderID:        order.ID,
+		AmountPaise:    amountPaise,
+		Currency:       "INR",
+		InvoiceID:      inv.InvoiceID,
+		InvoiceNumber:  inv.InvoiceNumber,
+		PlanCode:       string(pc),
+		BillingCycle:   string(cycle),
+		Subtotal:       inv.Subtotal,
+		DiscountAmount: inv.DiscountAmount,
+		TaxAmount:      inv.TaxAmount,
+		Total:          inv.Total,
+	}, nil
+}
+
+func (s *PaymentService) VerifyRazorpayPayment(
+	ctx context.Context,
+	companyID int64,
+	req VerifyRazorpayRequest,
+	actor auth.Actor,
+	ip, ua string,
+) (*Payment, error) {
+	if s.rzpKeySecret == "" {
+		return nil, apperr.Validation("RAZORPAY_NOT_CONFIGURED", "Razorpay secret not configured")
+	}
+	if !verifyRazorpayPaymentSignature(req.RazorpayOrderID, req.RazorpayPaymentID, req.RazorpaySignature, s.rzpKeySecret) {
+		return nil, ErrInvalidWebhookSignature
+	}
+
+	var pay *Payment
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		existing, err := s.payRepo.GetByGatewayOrderIDForUpdate(ctx, tx, GatewayRazorpay, req.RazorpayOrderID)
+		if err != nil {
+			return err
+		}
+		if existing.CompanyID != companyID {
+			return ErrPaymentNotFound
+		}
+		if existing.Status == PaymentSucceeded {
+			pay = existing
+			return nil
+		}
+
+		now := time.Now().UTC()
+		if err := s.payRepo.UpdateStatus(ctx, tx, existing.PaymentID, UpdatePaymentStatusParams{
+			Status:           PaymentSucceeded,
+			GatewayPaymentID: &req.RazorpayPaymentID,
+			GatewaySignature: &req.RazorpaySignature,
+			PaidAt:           &now,
+		}); err != nil {
+			return err
+		}
+
+		if existing.InvoiceID != nil {
+			if err := s.invRepo.MarkPaid(ctx, tx, *existing.InvoiceID, now); err != nil && !errors.Is(err, ErrInvoiceAlreadyPaid) {
+				return err
+			}
+		}
+
+		if err := s.activateOrExtendSubInTx(
+			ctx, tx, companyID, existing.PaymentID, existing.Amount, ActorCustomer, &actor.UserID, existing.InvoiceID,
+		); err != nil {
+			return err
+		}
+
+		pay, err = s.payRepo.GetByID(ctx, tx, existing.PaymentID)
+		if err != nil {
+			return err
+		}
+		return s.audit.Log(ctx, tx, audit.Entry{
+			Action:     "payment.razorpay_verified",
+			EntityType: "payment",
+			EntityID:   pay.PaymentID.String(),
+			CompanyID:  &companyID,
+			Actor:      actor,
+			After:      auditJSONAny(pay),
+			IPAddress:  ip,
+			UserAgent:  ua,
+		})
+	})
+	return pay, err
+}
+
+// ============================================================
+// Subscription activation / renewal / upgrade
+// ============================================================
+
+// activateOrExtendSubInTx activates, renews, or upgrades the company's
+// subscription after a successful payment.
+//
+//   - If the company has no active subscription row and the invoice carries a
+//     plan_code, a brand-new active subscription is created (covers
+//     free → paid upgrades and post-cancel / post-expiry reactivation).
+//   - Otherwise the current row is updated in place. If the invoice targets a
+//     different plan/cycle, PlanCode, BillingCycle, DurationDays and
+//     PriceLockedIn are rolled forward so `companies.plan` stays accurate.
 func (s *PaymentService) activateOrExtendSubInTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -382,36 +619,108 @@ func (s *PaymentService) activateOrExtendSubInTx(
 	amount float64,
 	actorType ActorType,
 	actorID *uuid.UUID,
+	invoiceID *uuid.UUID,
 ) error {
-	sub, err := s.subRepo.GetActiveByCompanyIDForUpdate(ctx, tx, companyID)
-	if err != nil {
-		if errors.Is(err, ErrNoActiveSubscription) {
-			return nil // payment recorded without an active subscription row
+	var targetPlan *PlanCode
+	var targetCycle *BillingCycle
+	if invoiceID != nil {
+		if items, err := s.invRepo.ListItems(ctx, tx, *invoiceID); err == nil && len(items) > 0 && items[0].PlanCode != nil {
+			pc := *items[0].PlanCode
+			targetPlan = &pc
+			c := CycleMonthly
+			if items[0].PeriodStart != nil && items[0].PeriodEnd != nil && items[0].PeriodEnd.Sub(*items[0].PeriodStart) > 60*24*time.Hour {
+				c = CycleYearly
+			}
+			targetCycle = &c
 		}
-		return err
 	}
 
 	now := time.Now().UTC()
+	sub, err := s.subRepo.GetActiveByCompanyIDForUpdate(ctx, tx, companyID)
+	if errors.Is(err, ErrNoActiveSubscription) {
+		if targetPlan == nil {
+			return nil
+		}
+		cycle := CycleMonthly
+		if targetCycle != nil {
+			cycle = *targetCycle
+		}
+		newEnd := now.AddDate(0, 0, cycle.Days())
+		created, cErr := s.subRepo.Create(ctx, tx, CreateSubscriptionParams{
+			CompanyID:     companyID,
+			PlanCode:      *targetPlan,
+			Status:        SubActive,
+			BillingCycle:  cycle,
+			DurationDays:  cycle.Days(),
+			PeriodStart:   now,
+			PeriodEnd:     newEnd,
+			PriceLockedIn: amount,
+			Currency:      "INR",
+			AutoRenew:     false,
+		})
+		if cErr != nil {
+			return cErr
+		}
+		if sErr := s.subRepo.SyncCompanyCache(ctx, tx, CompanyCacheUpdate{
+			CompanyID:          companyID,
+			SubscriptionID:     &created.SubscriptionID,
+			PlanCode:           string(created.PlanCode),
+			SubscriptionStatus: string(SubActive),
+			Status:             "active",
+			PeriodStart:        &now,
+			PeriodEnd:          &newEnd,
+		}); sErr != nil {
+			return sErr
+		}
+		return s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
+			SubscriptionID: created.SubscriptionID,
+			CompanyID:      companyID,
+			EventType:      EventPaymentSucceeded,
+			ToStatus:       strPtr(string(SubActive)),
+			ToPlanCode:     strPtr(string(created.PlanCode)),
+			Metadata:       map[string]any{"payment_id": paymentID.String(), "amount": amount},
+			ActorType:      actorType,
+			ActorID:        actorID,
+		})
+	}
+	if err != nil {
+		return err
+	}
+
+	effPlan := sub.PlanCode
+	if targetPlan != nil {
+		effPlan = *targetPlan
+	}
+	effCycle := sub.BillingCycle
+	if targetCycle != nil {
+		effCycle = *targetCycle
+	}
+
 	var newStart, newEnd time.Time
 	switch sub.Status {
 	case SubTrialing, SubPastDue:
 		newStart = now
-		newEnd = now.AddDate(0, 0, sub.BillingCycle.Days())
+		newEnd = now.AddDate(0, 0, effCycle.Days())
 	case SubActive:
 		base := sub.PeriodEnd
-		if now.After(base) {
+		if now.After(base) || effPlan != sub.PlanCode {
 			base = now
 		}
 		newStart = sub.PeriodStart
-		newEnd = base.AddDate(0, 0, sub.BillingCycle.Days())
+		newEnd = base.AddDate(0, 0, effCycle.Days())
 	}
 
 	active := SubActive
 	cancelFalse := false
+	days := effCycle.Days()
 	if err := s.subRepo.Update(ctx, tx, sub.SubscriptionID, UpdateSubscriptionParams{
+		PlanCode:          &effPlan,
+		BillingCycle:      &effCycle,
+		DurationDays:      &days,
 		Status:            &active,
 		PeriodStart:       &newStart,
 		PeriodEnd:         &newEnd,
+		PriceLockedIn:     &amount,
 		CancelAtPeriodEnd: &cancelFalse,
 	}); err != nil {
 		return err
@@ -420,7 +729,7 @@ func (s *PaymentService) activateOrExtendSubInTx(
 	if err := s.subRepo.SyncCompanyCache(ctx, tx, CompanyCacheUpdate{
 		CompanyID:          companyID,
 		SubscriptionID:     &sub.SubscriptionID,
-		PlanCode:           string(sub.PlanCode),
+		PlanCode:           string(effPlan),
 		SubscriptionStatus: string(SubActive),
 		Status:             "active",
 		PeriodStart:        &newStart,
@@ -437,7 +746,7 @@ func (s *PaymentService) activateOrExtendSubInTx(
 		FromStatus:     strPtr(string(sub.Status)),
 		ToStatus:       strPtr(string(SubActive)),
 		FromPlanCode:   strPtr(string(sub.PlanCode)),
-		ToPlanCode:     strPtr(string(sub.PlanCode)),
+		ToPlanCode:     strPtr(string(effPlan)),
 		Metadata: map[string]any{
 			"payment_id":     paymentID.String(),
 			"amount":         amount,

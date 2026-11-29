@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -220,19 +221,35 @@ func (h *Handler) CreateCoupon(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ListCoupons(w http.ResponseWriter, r *http.Request) {
-	activeOnly := r.URL.Query().Get("active_only") == "true"
-	coupons, err := h.couponSvc.List(r.Context(), activeOnly)
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+
+	if status == "" {
+		status = "all"
+	}
+
+	if status != "all" && status != "active" && status != "inactive" {
+		h.FailMsg(
+			w,
+			http.StatusBadRequest,
+			"INVALID_COUPON_STATUS",
+			"status must be all, active, or inactive",
+		)
+		return
+	}
+
+	coupons, err := h.couponSvc.List(r.Context(), status)
 	if err != nil {
 		h.Fail(w, err)
 		return
 	}
+
 	out := make([]CouponResponse, len(coupons))
 	for i, c := range coupons {
 		out[i] = ToCouponResponse(c)
 	}
+
 	h.Success(w, out)
 }
-
 func (h *Handler) PreviewCoupon(w http.ResponseWriter, r *http.Request) {
 	companyID, ok := h.resolveCompanyID(w, r)
 	if !ok {
@@ -476,4 +493,176 @@ func (h *Handler) resolveCompanyID(w http.ResponseWriter, r *http.Request) (int6
 		return 0, false
 	}
 	return id, true
+}
+
+type UpdateCouponStatusRequest struct {
+	IsActive *bool `json:"is_active"`
+}
+
+func (h *Handler) UpdateCouponStatus(w http.ResponseWriter, r *http.Request) {
+	couponID, ok := h.UUIDParam(w, r, "couponID")
+	if !ok {
+		return
+	}
+
+	var req UpdateCouponStatusRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(
+			w,
+			http.StatusBadRequest,
+			"INVALID_BODY",
+			"invalid JSON body",
+		)
+		return
+	}
+
+	if req.IsActive == nil {
+		h.FailMsg(
+			w,
+			http.StatusBadRequest,
+			"MISSING_IS_ACTIVE",
+			"is_active is required",
+		)
+		return
+	}
+
+	actor := h.MustActor(r.Context())
+
+	c, err := h.couponSvc.SetActive(
+		r.Context(),
+		couponID,
+		*req.IsActive,
+		actor,
+		h.ClientIP(r),
+		h.UserAgent(r),
+	)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+
+	h.Success(w, ToCouponResponse(c))
+}
+// ── Store Owner Self-Serve Billing ───────────────────────────────────────────
+
+func (h *Handler) StoreOverview(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	limits, err := ResolveLimits(r.Context(), h.svc.db.DBTX(), actor.CompanyID)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	usage, err := FetchUsage(r.Context(), h.svc.db.DBTX(), actor.CompanyID)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	plans, err := h.svc.ListPlans(r.Context())
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	planResps := make([]PlanResponse, len(plans))
+	for i, p := range plans {
+		planResps[i] = ToPlanResponse(p)
+	}
+
+	var subResp *SubscriptionResponse
+	if sub, err := h.svc.GetActive(r.Context(), actor.CompanyID); err == nil {
+		sr := ToSubscriptionResponse(sub)
+		subResp = &sr
+	}
+
+	h.Success(w, map[string]any{
+		"limits":       limits,
+		"usage":        usage,
+		"subscription": subResp,
+		"plans":        planResps,
+	})
+}
+
+func (h *Handler) StoreListInvoices(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	limit := h.QueryInt(r, "limit", 20)
+	offset := h.QueryInt(r, "offset", 0)
+	invs, total, err := h.paySvc.ListInvoices(r.Context(), actor.CompanyID, limit, offset)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	items := make([]InvoiceResponse, len(invs))
+	for i, inv := range invs {
+		items[i] = ToInvoiceResponse(inv, nil)
+	}
+	h.Success(w, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+}
+
+func (h *Handler) StoreListPayments(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	limit := h.QueryInt(r, "limit", 20)
+	offset := h.QueryInt(r, "offset", 0)
+	pays, total, err := h.paySvc.ListPayments(r.Context(), actor.CompanyID, limit, offset)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	items := make([]PaymentResponse, len(pays))
+	for i, p := range pays {
+		items[i] = ToPaymentResponse(p)
+	}
+	h.Success(w, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+}
+
+func (h *Handler) StorePreviewCoupon(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	var req PreviewCouponRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	cycle := BillingCycle(req.BillingCycle)
+	if cycle == "" {
+		cycle = CycleMonthly
+	}
+	prev, err := h.couponSvc.Preview(r.Context(), actor.CompanyID, req.Code, PlanCode(req.PlanCode), cycle, req.BaseAmount)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, map[string]any{
+		"coupon":          ToCouponResponse(prev.Coupon),
+		"base_amount":     prev.BaseAmount,
+		"discount_amount": prev.DiscountAmount,
+		"final_amount":    prev.FinalAmount,
+	})
+}
+
+func (h *Handler) StoreCheckout(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	var req StoreCheckoutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	res, err := h.paySvc.CreateRazorpayCheckout(r.Context(), actor.CompanyID, req, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, "", res)
+}
+
+func (h *Handler) StoreVerifyRazorpay(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	var req VerifyRazorpayRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	pay, err := h.paySvc.VerifyRazorpayPayment(r.Context(), actor.CompanyID, req, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, ToPaymentResponse(pay))
 }

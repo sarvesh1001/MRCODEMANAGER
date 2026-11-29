@@ -14,6 +14,7 @@ type OutputEntry struct {
 	EntryDate        string    `json:"entry_date"` // YYYY-MM-DD
 	Shift            *string   `json:"shift,omitempty"`
 	StyleCode        *string   `json:"style_code,omitempty"`
+	BatchNo          *string   `json:"batch_no,omitempty"`
 	QuantityProduced int       `json:"quantity_produced"`
 	QuantityRejected int       `json:"quantity_rejected"`
 	Notes            *string   `json:"notes,omitempty"`
@@ -24,4 +25,12 @@ type OutputEntry struct {
 	ServerTimestamp  time.Time `json:"server_timestamp"`
 	UUID             uuid.UUID `json:"uuid"`
 	CreatedAt        time.Time `json:"created_at"`
+}
+
+type BatchChoice struct {
+	BatchNo          string    `json:"batch_no"`
+	LastActivityAt   time.Time `json:"last_activity_at"`
+	ItemsCount       int       `json:"items_count"`
+	TotalIssuedValue float64   `json:"total_issued_value"`
+	TotalProduced    int64     `json:"total_produced"`
 }

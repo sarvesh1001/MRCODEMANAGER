@@ -426,3 +426,30 @@ func ToRefundResponse(rf *Refund) RefundResponse {
 		CreatedAt:   rf.CreatedAt,
 	}
 }
+type StoreCheckoutRequest struct {
+	PlanCode     string `json:"plan_code"`
+	BillingCycle string `json:"billing_cycle"` // monthly | yearly
+	CouponCode   string `json:"coupon_code,omitempty"`
+}
+
+type StoreCheckoutResponse struct {
+	FreeActivation bool      `json:"free_activation"`
+	KeyID          string    `json:"key_id,omitempty"`
+	OrderID        string    `json:"order_id,omitempty"`
+	AmountPaise    int64     `json:"amount_paise"`
+	Currency       string    `json:"currency"`
+	InvoiceID      uuid.UUID `json:"invoice_id"`
+	InvoiceNumber  string    `json:"invoice_number"`
+	PlanCode       string    `json:"plan_code"`
+	BillingCycle   string    `json:"billing_cycle"`
+	Subtotal       float64   `json:"subtotal"`
+	DiscountAmount float64   `json:"discount_amount"`
+	TaxAmount      float64   `json:"tax_amount"`
+	Total          float64   `json:"total"`
+}
+
+type VerifyRazorpayRequest struct {
+	RazorpayOrderID   string `json:"razorpay_order_id"`
+	RazorpayPaymentID string `json:"razorpay_payment_id"`
+	RazorpaySignature string `json:"razorpay_signature"`
+}

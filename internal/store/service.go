@@ -168,10 +168,64 @@ func (s *Service) UpdateRolePermissions(ctx context.Context, roleID uuid.UUID, r
 	return updated, err
 }
 
-func (s *Service) ListEmployees(ctx context.Context, actor auth.Actor) ([]*Employee, error) {
-	return s.repo.ListEmployees(ctx, s.db.DBTX(), actor.CompanyID)
-}
+func (s *Service) ListEmployees(
+	ctx context.Context,
+	actor auth.Actor,
+	status string,
+	search string,
+) ([]*Employee, error) {
 
+	employees, err := s.repo.ListEmployees(
+		ctx,
+		s.db.DBTX(),
+		actor.CompanyID,
+		status,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	search = strings.ToLower(strings.TrimSpace(search))
+	if search == "" {
+		return employees, nil
+	}
+
+	// Names and phone numbers are encrypted, so search their
+	// decrypted values after retrieving the company employees.
+	digits := strings.NewReplacer(
+		"+", "",
+		" ", "",
+		"-", "",
+		"(", "",
+		")", "",
+	).Replace(search)
+
+	filtered := make([]*Employee, 0)
+
+	for _, emp := range employees {
+		name := strings.ToLower(emp.FullName)
+		username := strings.ToLower(emp.Username)
+		phoneNumber := strings.ToLower(emp.Phone)
+
+		normalizedPhone := strings.NewReplacer(
+			"+", "",
+			" ", "",
+			"-", "",
+			"(", "",
+			")", "",
+		).Replace(phoneNumber)
+
+		if strings.Contains(name, search) ||
+			strings.Contains(username, search) ||
+			strings.Contains(phoneNumber, search) ||
+			(digits != "" && strings.Contains(normalizedPhone, digits)) {
+
+			filtered = append(filtered, emp)
+		}
+	}
+
+	return filtered, nil
+}
 func (s *Service) CreateEmployee(ctx context.Context, req CreateEmployeeRequest, actor auth.Actor, ip, ua string) (*Employee, error) {
 	if err := validateCreateEmployee(&req); err != nil {
 		return nil, err
@@ -277,12 +331,57 @@ func (s *Service) CreateEmployee(ctx context.Context, req CreateEmployeeRequest,
 }
 
 func (s *Service) UpdateEmployee(ctx context.Context, targetUserID uuid.UUID, req UpdateEmployeeRequest, actor auth.Actor, ip, ua string) (*Employee, error) {
-	if req.RoleID == nil && req.EmployeeCode == nil && req.IsActive == nil &&
+	if req.Username == nil && req.FullName == nil && req.Phone == nil &&
+		req.RoleID == nil && req.EmployeeCode == nil && req.IsActive == nil &&
 		req.PrimaryLocationID == nil && req.LocationScope == nil && req.LocationGrants == nil {
 		return nil, apperr.Validation("NO_FIELDS_TO_UPDATE", "at least one field must be provided")
 	}
 	if req.IsActive != nil && !*req.IsActive && targetUserID == actor.UserID {
 		return nil, ErrCannotDeactivateSelf
+	}
+
+	var userUpd UpdateUserParams
+	editingIdentity := false
+
+	if req.Username != nil {
+		u := strings.TrimSpace(*req.Username)
+		if len(u) < 3 || len(u) > 100 {
+			return nil, apperr.Validation("INVALID_USERNAME", "username must be 3-100 characters")
+		}
+		userUpd.Username = &u
+		editingIdentity = true
+	}
+	if req.FullName != nil {
+		fn := strings.TrimSpace(*req.FullName)
+		if len(fn) < 1 || len(fn) > 255 {
+			return nil, apperr.Validation("INVALID_FULL_NAME", "full_name must be 1-255 characters")
+		}
+		fnSealed, err := s.crypto.Encrypt([]byte(fn), "full_name")
+		if err != nil {
+			return nil, apperr.Internal(err)
+		}
+		userUpd.FullName = &fn
+		userUpd.FullNameEncrypted = fnSealed.Ciphertext
+		userUpd.FullNameDEK = &fnSealed.WrappedDEK
+		userUpd.FullNameKeyID = &fnSealed.KeyID
+		editingIdentity = true
+	}
+	if req.Phone != nil {
+		rawPhone := strings.TrimSpace(*req.Phone)
+		normalized, ok := phone.NormalizeIndiaMobile(rawPhone)
+		if !ok {
+			return nil, apperr.Validation("INVALID_PHONE", "phone must be a valid India mobile number")
+		}
+		phSealed, err := s.crypto.Encrypt([]byte(normalized), "phone")
+		if err != nil {
+			return nil, apperr.Internal(err)
+		}
+		phHash := s.crypto.Hash([]byte(normalized))
+		userUpd.PhoneHash = &phHash
+		userUpd.PhoneEncrypted = phSealed.Ciphertext
+		userUpd.PhoneDEK = &phSealed.WrappedDEK
+		userUpd.PhoneKeyID = &phSealed.KeyID
+		editingIdentity = true
 	}
 
 	var after *Employee
@@ -304,6 +403,23 @@ func (s *Service) UpdateEmployee(ctx context.Context, targetUserID uuid.UUID, re
 		if actorLevel > 0 && before.RoleLevel <= actorLevel && targetUserID != actor.UserID {
 			return ErrInsufficientRoleLevel
 		}
+
+		if editingIdentity {
+			companyCount, err := s.repo.CountUserActiveCompanies(ctx, tx, targetUserID)
+			if err != nil {
+				return err
+			}
+			if companyCount > 1 {
+				return apperr.Forbidden(
+					"USER_MULTI_COMPANY_EDIT_BLOCK",
+					"cannot change username, name, or phone of a user belonging to multiple companies",
+				)
+			}
+			if err := s.repo.UpdateCompanyUser(ctx, tx, targetUserID, userUpd); err != nil {
+				return err
+			}
+		}
+
 		if req.RoleID != nil {
 			newRole, err := s.repo.GetRoleByID(ctx, tx, actor.CompanyID, *req.RoleID)
 			if err != nil {
@@ -407,7 +523,7 @@ func (s *Service) UpdateEmployee(ctx context.Context, targetUserID uuid.UUID, re
 	return after, err
 }
 
-// ResetEmployeePassword lets a company owner (or an employee granted store.user.manage)
+
 // reset the password of a lower-ranked employee in the SAME company, provided the
 // target user does not belong to multiple companies.
 func (s *Service) ResetEmployeePassword(

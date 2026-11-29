@@ -24,20 +24,6 @@ type Repository interface {
 }
 
 // ListFilter describes the query parameters accepted by the list endpoint.
-// All fields are optional — empty means "don't filter on this".
-type ListFilter struct {
-	CompanyID       *int64
-	PlatformAdminID *uuid.UUID
-	CompanyUserID   *uuid.UUID
-	Action          string
-	EntityType      string
-	EntityID        string
-	FromTime        *time.Time
-	ToTime          *time.Time
-	Limit           int // default 50, max 200
-	Offset          int
-}
-
 // ============================================================
 // Postgres implementation
 // ============================================================
@@ -107,66 +93,103 @@ func (r *postgresRepository) GetByID(ctx context.Context, q db.DBTX, id int64) (
 	return scanLog(row)
 }
 
-func (r *postgresRepository) List(ctx context.Context, q db.DBTX, f ListFilter) ([]*Log, int64, error) {
+func (r *postgresRepository) List(
+	ctx context.Context,
+	q db.DBTX,
+	f ListFilter,
+) ([]*Log, int64, error) {
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
 	if f.Limit > 200 {
 		f.Limit = 200
 	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
 
 	where := []string{"1=1"}
 	args := []any{}
 	idx := 1
 
-	if f.CompanyID != nil {
-		where = append(where, fmt.Sprintf("company_id = $%d", idx))
-		args = append(args, *f.CompanyID)
+	addExact := func(column string, value any) {
+		where = append(where, fmt.Sprintf("%s = $%d", column, idx))
+		args = append(args, value)
 		idx++
+	}
+
+	addPartial := func(column, value string) {
+		if value == "" {
+			return
+		}
+
+		where = append(
+			where,
+			fmt.Sprintf("%s ILIKE $%d ESCAPE '!'", column, idx),
+		)
+		args = append(args, "%"+escapeLike(value)+"%")
+		idx++
+	}
+
+	// Exact ID filters.
+	if f.CompanyID != nil {
+		addExact("company_id", *f.CompanyID)
 	}
 	if f.PlatformAdminID != nil {
-		where = append(where, fmt.Sprintf("platform_admin_id = $%d", idx))
-		args = append(args, *f.PlatformAdminID)
-		idx++
+		addExact("platform_admin_id", *f.PlatformAdminID)
 	}
 	if f.CompanyUserID != nil {
-		where = append(where, fmt.Sprintf("company_user_id = $%d", idx))
-		args = append(args, *f.CompanyUserID)
+		addExact("company_user_id", *f.CompanyUserID)
+	}
+
+	// Partial dedicated filters.
+	addPartial("action", f.Action)
+	addPartial("entity_type", f.EntityType)
+	addPartial("entity_id", f.EntityID)
+
+	// General search across audit fields.
+	if search := strings.TrimSpace(f.Search); search != "" {
+		pattern := "%" + escapeLike(search) + "%"
+
+		where = append(where, fmt.Sprintf(`(
+			action ILIKE $%d ESCAPE '!'
+			OR entity_type ILIKE $%d ESCAPE '!'
+			OR COALESCE(entity_id, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(company_id::text, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(platform_admin_id::text, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(company_user_id::text, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(device_id, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(ip_address::text, '') ILIKE $%d ESCAPE '!'
+			OR COALESCE(user_agent, '') ILIKE $%d ESCAPE '!'
+		)`, idx, idx, idx, idx, idx, idx, idx, idx, idx))
+
+		args = append(args, pattern)
 		idx++
 	}
-	if f.Action != "" {
-		where = append(where, fmt.Sprintf("action = $%d", idx))
-		args = append(args, f.Action)
-		idx++
-	}
-	if f.EntityType != "" {
-		where = append(where, fmt.Sprintf("entity_type = $%d", idx))
-		args = append(args, f.EntityType)
-		idx++
-	}
-	if f.EntityID != "" {
-		where = append(where, fmt.Sprintf("entity_id = $%d", idx))
-		args = append(args, f.EntityID)
-		idx++
-	}
+
 	if f.FromTime != nil {
 		where = append(where, fmt.Sprintf("created_at >= $%d", idx))
 		args = append(args, *f.FromTime)
 		idx++
 	}
+
 	if f.ToTime != nil {
 		where = append(where, fmt.Sprintf("created_at <= $%d", idx))
 		args = append(args, *f.ToTime)
 		idx++
 	}
+
 	whereSQL := strings.Join(where, " AND ")
 
 	var total int64
-	if err := q.QueryRow(ctx,
-		"SELECT COUNT(*) FROM audit_log WHERE "+whereSQL, args...,
+	if err := q.QueryRow(
+		ctx,
+		"SELECT COUNT(*) FROM audit_log WHERE "+whereSQL,
+		args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("audit count: %w", err)
 	}
+
 	if total == 0 {
 		return []*Log{}, 0, nil
 	}
@@ -181,6 +204,7 @@ func (r *postgresRepository) List(ctx context.Context, q db.DBTX, f ListFilter) 
 		ORDER BY created_at DESC, id DESC
 		LIMIT $%d OFFSET $%d
 	`, whereSQL, idx, idx+1)
+
 	args = append(args, f.Limit, f.Offset)
 
 	rows, err := q.Query(ctx, listSQL, args...)
@@ -190,6 +214,7 @@ func (r *postgresRepository) List(ctx context.Context, q db.DBTX, f ListFilter) 
 	defer rows.Close()
 
 	out := make([]*Log, 0, f.Limit)
+
 	for rows.Next() {
 		l, err := scanLog(rows)
 		if err != nil {
@@ -197,10 +222,25 @@ func (r *postgresRepository) List(ctx context.Context, q db.DBTX, f ListFilter) 
 		}
 		out = append(out, l)
 	}
+
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("audit iterate: %w", err)
 	}
+
 	return out, total, nil
+}
+
+// escapeLike treats user input literally rather than interpreting
+// %, _ or ! as SQL LIKE pattern characters. The '!' character is used
+// as the escape character (see ESCAPE '!' in the ILIKE clauses above),
+// which avoids the backslash-escaping ambiguity of ESCAPE '\\'.
+func escapeLike(value string) string {
+	replacer := strings.NewReplacer(
+		"!", "!!",
+		"%", "!%",
+		"_", "!_",
+	)
+	return replacer.Replace(value)
 }
 
 // scanLog works for both pgx.Row (QueryRow) and pgx.Rows (Query).
@@ -245,4 +285,18 @@ func scanLog(row interface{ Scan(...any) error }) (*Log, error) {
 		l.AfterJSON = &rm
 	}
 	return &l, nil
+}
+
+type ListFilter struct {
+	CompanyID       *int64
+	PlatformAdminID *uuid.UUID
+	CompanyUserID   *uuid.UUID
+	Search          string
+	Action          string
+	EntityType      string
+	EntityID        string
+	FromTime        *time.Time
+	ToTime          *time.Time
+	Limit           int
+	Offset          int
 }

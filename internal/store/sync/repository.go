@@ -244,6 +244,7 @@ func (r *Repository) ListSnapshotItems(ctx context.Context, q db.DBTX, companyID
 		SELECT id, qr_token, sku, name, short_name, category_id,
 		       item_class, default_issue_mode, item_type,
 		       base_uom, issue_uom, conversion_factor, reorder_point,
+		       approval_threshold_qty,
 		       preferred_vendor_id, last_purchase_rate, moving_avg_rate,
 		       default_qty, photo_url, is_active, updated_at
 		FROM items
@@ -261,6 +262,7 @@ func (r *Repository) ListSnapshotItems(ctx context.Context, q db.DBTX, companyID
 			&it.ID, &it.QRToken, &it.SKU, &it.Name, &it.ShortName, &it.CategoryID,
 			&it.ItemClass, &it.DefaultIssueMode, &it.ItemType,
 			&it.BaseUOM, &it.IssueUOM, &it.ConversionFactor, &it.ReorderPoint,
+			&it.ApprovalThresholdQty,
 			&it.PreferredVendorID, &it.LastPurchaseRate, &it.MovingAvgRate,
 			&it.DefaultQty, &it.PhotoURL, &it.IsActive, &it.UpdatedAt,
 		); err != nil {
@@ -270,7 +272,6 @@ func (r *Repository) ListSnapshotItems(ctx context.Context, q db.DBTX, companyID
 	}
 	return out, rows.Err()
 }
-
 func (r *Repository) ListSnapshotReorderRules(ctx context.Context, q db.DBTX, companyID int64, locIDs []int64, updatedAfter *time.Time) ([]SnapshotReorderRule, error) {
 	if len(locIDs) == 0 {
 		return []SnapshotReorderRule{}, nil

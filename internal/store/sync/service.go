@@ -60,75 +60,6 @@ func (s *Service) SetWakeup(fn func()) {
 
 // GetSnapshot returns full bootstrap data (or delta changes since updatedAfter)
 // so the mobile app can run 100% offline in a factory with zero signal.
-func (s *Service) GetSnapshot(ctx context.Context, actor auth.Actor, updatedAfter *time.Time) (*SnapshotResponse, error) {
-	serverTime := time.Now().UTC()
-	q := s.db.DBTX()
-
-	settings, err := s.repo.GetSnapshotSettings(ctx, q, actor.CompanyID)
-	if err != nil {
-		return nil, err
-	}
-	locations, err := s.repo.ListAccessibleLocations(ctx, q, actor)
-	if err != nil {
-		return nil, err
-	}
-	locIDs := make([]int64, len(locations))
-	for i, l := range locations {
-		locIDs[i] = l.ID
-	}
-
-	categories, err := s.repo.ListSnapshotCategories(ctx, q, actor.CompanyID, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	vendors, err := s.repo.ListSnapshotVendors(ctx, q, actor.CompanyID, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	costCenters, err := s.repo.ListSnapshotCostCenters(ctx, q, actor.CompanyID, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	persons, err := s.repo.ListSnapshotPersons(ctx, q, actor.CompanyID, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	items, err := s.repo.ListSnapshotItems(ctx, q, actor.CompanyID, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	rules, err := s.repo.ListSnapshotReorderRules(ctx, q, actor.CompanyID, locIDs, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-	balances, err := s.repo.ListSnapshotBalances(ctx, q, actor.CompanyID, locIDs, updatedAfter)
-	if err != nil {
-		return nil, err
-	}
-
-	return &SnapshotResponse{
-		ServerTime: serverTime,
-		IsDelta:    updatedAfter != nil,
-		Actor: SnapshotActor{
-			UserID:            actor.UserID,
-			Username:          actor.Username,
-			RoleName:          actor.RoleName,
-			CompanyUUID:       actor.CompanyUUID,
-			PrimaryLocationID: actor.PrimaryLocationID,
-			LocationScope:     actor.LocationScope,
-			Permissions:       auth.NamesFromMask(actor.Mask),
-		},
-		Settings:     settings,
-		Locations:    locations,
-		Categories:   categories,
-		Vendors:      vendors,
-		CostCenters:  costCenters,
-		Persons:      persons,
-		Items:        items,
-		ReorderRules: rules,
-		Balances:     balances,
-	}, nil
-}
 
 // EnqueueBatch durably persists up to 100 offline operations in a single fast DB tx
 // and wakes up the background worker pool.
@@ -216,6 +147,88 @@ func (s *Service) ListBatches(ctx context.Context, actor auth.Actor, status stri
 
 // ProcessClaimedBatch executes all pending items inside a claimed batch in strict
 // (device_timestamp, seq) order.
+// GetSnapshot returns full bootstrap data (or delta changes since updatedAfter)
+// so the mobile app can run 100% offline in a factory with zero signal.
+//
+// All reads here go through the read pool (ReadDBTX) — snapshotting is a pure
+// read path and has no business consuming write-pool capacity on a busy primary.
+func (s *Service) GetSnapshot(ctx context.Context, actor auth.Actor, updatedAfter *time.Time) (*SnapshotResponse, error) {
+	serverTime := time.Now().UTC()
+	q := s.db.ReadDBTX()
+
+	settings, err := s.repo.GetSnapshotSettings(ctx, q, actor.CompanyID)
+	if err != nil {
+		return nil, err
+	}
+	locations, err := s.repo.ListAccessibleLocations(ctx, q, actor)
+	if err != nil {
+		return nil, err
+	}
+	locIDs := make([]int64, len(locations))
+	for i, l := range locations {
+		locIDs[i] = l.ID
+	}
+
+	categories, err := s.repo.ListSnapshotCategories(ctx, q, actor.CompanyID, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	vendors, err := s.repo.ListSnapshotVendors(ctx, q, actor.CompanyID, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	costCenters, err := s.repo.ListSnapshotCostCenters(ctx, q, actor.CompanyID, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	persons, err := s.repo.ListSnapshotPersons(ctx, q, actor.CompanyID, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.repo.ListSnapshotItems(ctx, q, actor.CompanyID, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := s.repo.ListSnapshotReorderRules(ctx, q, actor.CompanyID, locIDs, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+	balances, err := s.repo.ListSnapshotBalances(ctx, q, actor.CompanyID, locIDs, updatedAfter)
+	if err != nil {
+		return nil, err
+	}
+
+	return &SnapshotResponse{
+		ServerTime: serverTime,
+		IsDelta:    updatedAfter != nil,
+		Actor: SnapshotActor{
+			UserID:            actor.UserID,
+			Username:          actor.Username,
+			RoleName:          actor.RoleName,
+			CompanyUUID:       actor.CompanyUUID,
+			PrimaryLocationID: actor.PrimaryLocationID,
+			LocationScope:     actor.LocationScope,
+			Permissions:       auth.NamesFromMask(actor.Mask),
+		},
+		Settings:     settings,
+		Locations:    locations,
+		Categories:   categories,
+		Vendors:      vendors,
+		CostCenters:  costCenters,
+		Persons:      persons,
+		Items:        items,
+		ReorderRules: rules,
+		Balances:     balances,
+	}, nil
+}
+
+// ProcessClaimedBatch executes all pending items inside a claimed batch in strict
+// (device_timestamp, seq) order.
+//
+// The heartbeat is throttled to once every 15 items — one UPDATE per item was
+// pure overhead on long batches and generated write-pool churn for no benefit.
+// The batch was already claimed at t=0, so we have the full reaper window to
+// burn through the first 15 items before the next heartbeat fires.
 func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 	items, err := s.repo.ListBatchItems(ctx, s.db.DBTX(), cb.ID, true)
 	if err != nil {
@@ -226,8 +239,10 @@ func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 	// Reconstruct fresh actor from DB so deactivated users/revoked permissions cannot execute stale queued ops.
 	actor, actorErr := s.buildFreshActor(ctx, cb.CompanyID, cb.UserID, cb.DeviceID)
 
-	for _, item := range items {
-		s.repo.TouchBatchHeartbeat(ctx, s.db.DBTX(), cb.ID)
+	for idx, item := range items {
+		if idx > 0 && idx%15 == 0 {
+			s.repo.TouchBatchHeartbeat(ctx, s.db.DBTX(), cb.ID)
+		}
 
 		if actorErr != nil {
 			code := apperr.CodeOf(actorErr)
@@ -284,7 +299,6 @@ func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 		})
 	}
 }
-
 func (s *Service) buildFreshActor(ctx context.Context, companyID int64, userID uuid.UUID, deviceID string) (auth.Actor, error) {
 	m, err := s.deviceRepo.LoadCompanyMembershipByID(ctx, s.db.DBTX(), userID, companyID)
 	if err != nil {

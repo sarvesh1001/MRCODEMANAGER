@@ -92,6 +92,8 @@ type CreateItemRequest struct {
 	DefaultQty         *float64   `json:"default_qty,omitempty"`
 	PhotoURL           *string    `json:"photo_url,omitempty"`
 	Notes              *string    `json:"notes,omitempty"`
+	ApprovalThresholdQty *float64 `json:"approval_threshold_qty,omitempty"`
+
 }
 
 type UpdateItemRequest struct {
@@ -119,6 +121,9 @@ type UpdateItemRequest struct {
 	PhotoURL           *string    `json:"photo_url,omitempty"`
 	Notes              *string    `json:"notes,omitempty"`
 	IsActive           *bool      `json:"is_active,omitempty"`
+	ApprovalThresholdQty      *float64 `json:"approval_threshold_qty,omitempty"`
+ClearApprovalThresholdQty bool     `json:"clear_approval_threshold_qty,omitempty"`
+
 }
 
 type UpsertItemVendorRequest struct {

@@ -411,6 +411,54 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 			return err
 		}
 
+		batchPtr := trimUpperPtr(req.BatchNo)
+
+		// 1. Cannot return more than net issued in this godown
+		netGodown, err := s.repo.GetNetIssuedQty(ctx, tx, actor.CompanyID, godownID, item.ID, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		if netGodown+0.00001 < baseQty {
+			return apperr.Conflict(
+				"RETURN_EXCEEDS_ISSUED",
+				fmt.Sprintf("cannot return %.4g %s; only %.4g %s net issued in this godown", baseQty, item.BaseUOM, math.Max(0, netGodown), item.BaseUOM),
+			)
+		}
+
+		// 2. If batch_no is specified, cannot return more than net issued for that batch
+		if batchPtr != nil {
+			netBatch, err := s.repo.GetNetIssuedQty(ctx, tx, actor.CompanyID, godownID, item.ID, nil, nil, batchPtr)
+			if err != nil {
+				return err
+			}
+			if netBatch+0.00001 < baseQty {
+				return apperr.Conflict(
+					"RETURN_EXCEEDS_ISSUED",
+					fmt.Sprintf("cannot return %.4g %s; only %.4g %s net issued for batch %s", baseQty, item.BaseUOM, math.Max(0, netBatch), item.BaseUOM, *batchPtr),
+				)
+			}
+		}
+
+		// 3. If recipient is specified, cannot return more than net issued to that recipient (and batch if given)
+		if req.IssuedToType != nil && req.IssuedToID != nil {
+			netRecipient, err := s.repo.GetNetIssuedQty(ctx, tx, actor.CompanyID, godownID, item.ID, req.IssuedToType, req.IssuedToID, batchPtr)
+			if err != nil {
+				return err
+			}
+			if netRecipient+0.00001 < baseQty {
+				if batchPtr != nil {
+					return apperr.Conflict(
+						"RETURN_EXCEEDS_ISSUED",
+						fmt.Sprintf("cannot return %.4g %s; recipient only has %.4g %s net issued for batch %s", baseQty, item.BaseUOM, math.Max(0, netRecipient), item.BaseUOM, *batchPtr),
+					)
+				}
+				return apperr.Conflict(
+					"RETURN_EXCEEDS_ISSUED",
+					fmt.Sprintf("cannot return %.4g %s; recipient only has %.4g %s net issued", baseQty, item.BaseUOM, math.Max(0, netRecipient), item.BaseUOM),
+				)
+			}
+		}
+
 		ratePtr, valPtr := resolveIssueValuation(baseQty, item)
 		newQty := round4(snap.QtyOnHand + baseQty)
 		newVal := snap.ValueOnHand
@@ -443,7 +491,7 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 			IssuedToID:      req.IssuedToID,
 			IssuedToName:    recipientName,
 			ReasonCode:      req.ReasonCode,
-			BatchNo:         trimUpperPtr(req.BatchNo),
+			BatchNo:         batchPtr,
 			ReferenceNo:     trimPtr(req.ReferenceNo),
 			Notes:           mergeNotes(req.Notes, notesSuffix),
 			DeviceTimestamp: devTS,
@@ -1067,18 +1115,21 @@ func (s *Service) ListLowStock(ctx context.Context, companyID int64, godownID *i
 	return s.repo.ListLowStock(ctx, s.db.DBTX(), companyID, godownID)
 }
 
-func (s *Service) ListTransactions(ctx context.Context, actor auth.Actor, f ListTransactionsFilter) ([]*StockTransaction, int64, error) {
+func (s *Service) ListTransactions(ctx context.Context, actor auth.Actor, f ListTransactionsFilter) ([]*StockTransaction, int64, bool, error) {
+	f.Search = strings.TrimSpace(f.Search)
+	f.BatchNo = strings.TrimSpace(f.BatchNo)
 	if !actor.Mask.Has(auth.PermStoreIssueViewAll) {
 		f.OwnOnly = true
 		f.ActorUserID = actor.UserID
 		pid, err := s.repo.GetPersonIDByUserID(ctx, s.db.DBTX(), actor.CompanyID, actor.UserID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		f.OwnPersonID = pid
 	}
 	return s.repo.ListTransactions(ctx, s.db.DBTX(), actor.CompanyID, f)
 }
+
 
 func convertToBaseQty(qty float64, uom string, item *ItemMeta) (float64, string, error) {
 	u := strings.ToLower(strings.TrimSpace(uom))

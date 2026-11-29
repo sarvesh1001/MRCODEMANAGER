@@ -44,6 +44,9 @@ func (s *ItemService) Create(ctx context.Context, req CreateItemRequest, actor a
 	if req.ConversionFactor != nil && *req.ConversionFactor <= 0 {
 		return nil, apperr.Validation("INVALID_CONVERSION_FACTOR", "conversion_factor must be > 0")
 	}
+	if req.ApprovalThresholdQty != nil && *req.ApprovalThresholdQty < 0 {
+		return nil, apperr.Validation("INVALID_APPROVAL_THRESHOLD_QTY", "approval_threshold_qty must be >= 0")
+	}
 	if req.ItemType == "" {
 		req.ItemType = "consumable"
 	} else if !isValidItemType(req.ItemType) {
@@ -176,6 +179,9 @@ func (s *ItemService) Update(ctx context.Context, id uuid.UUID, req UpdateItemRe
 	if req.ConversionFactor != nil && *req.ConversionFactor <= 0 {
 		return nil, apperr.Validation("INVALID_CONVERSION_FACTOR", "conversion_factor must be > 0")
 	}
+	if req.ApprovalThresholdQty != nil && *req.ApprovalThresholdQty < 0 {
+		return nil, apperr.Validation("INVALID_APPROVAL_THRESHOLD_QTY", "approval_threshold_qty must be >= 0")
+	}
 	if req.ItemClass != nil && !isValidItemClass(*req.ItemClass) {
 		return nil, apperr.Validation("INVALID_ITEM_CLASS", "invalid item_class")
 	}
@@ -296,7 +302,14 @@ func isValidItemType(t string) bool {
 	}
 	return false
 }
-
+func (s *ItemService) DeleteItemVendor(ctx context.Context, itemID, vendorID uuid.UUID, actor auth.Actor) error {
+	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		if _, err := s.repo.GetByID(ctx, tx, actor.CompanyID, itemID); err != nil {
+			return err
+		}
+		return s.repo.DeleteItemVendor(ctx, tx, actor.CompanyID, itemID, vendorID)
+	})
+}
 func isItemUpdateEmpty(r UpdateItemRequest) bool {
 	return r.SKU == nil && r.Name == nil && r.ShortName == nil && r.CategoryID == nil &&
 		r.ItemClass == nil && r.DefaultIssueMode == nil && r.ItemType == nil &&
@@ -305,5 +318,6 @@ func isItemUpdateEmpty(r UpdateItemRequest) bool {
 		r.ReorderPoint == nil && r.MinLevel == nil && r.MaxLevel == nil &&
 		r.SafetyStock == nil && r.LeadTimeDays == nil && r.PreferredVendorID == nil &&
 		r.LastPurchaseRate == nil && r.ShelfLifeDays == nil && r.DefaultQty == nil &&
+		r.ApprovalThresholdQty == nil && !r.ClearApprovalThresholdQty &&
 		r.PhotoURL == nil && r.Notes == nil && r.IsActive == nil
 }

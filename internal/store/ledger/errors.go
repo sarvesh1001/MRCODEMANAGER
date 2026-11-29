@@ -11,4 +11,5 @@ var (
 	ErrAlreadyReversed     = apperr.Conflict("ALREADY_REVERSED", "this transaction has already been reversed")
 	ErrRecipientNotFound   = apperr.NotFound("RECIPIENT_NOT_FOUND", "issued_to recipient not found in this company")
 	ErrInvalidUOM          = apperr.Validation("INVALID_UOM", "uom must match item's base_uom or issue_uom")
+	ErrReturnExceedsIssued = apperr.Conflict("RETURN_EXCEEDS_ISSUED", "return quantity exceeds net issued quantity")
 )

@@ -22,7 +22,8 @@ func RegisterRoutes(r chi.Router, refH *RefHandler, itemH *ItemHandler) {
 		Post("/vendors", refH.CreateVendor)
 	r.With(auth.RequirePermission(auth.PermStoreVendorManage)).
 		Patch("/vendors/{id}", refH.UpdateVendor)
-
+	r.With(auth.RequireAnyPermission(auth.PermStoreVendorView, auth.PermStoreItemView)).
+		Get("/vendors/{id}/items", refH.ListVendorItems)
 	// Cost Centers (departments / lines / machines / shifts)
 	r.With(auth.RequirePermission(auth.PermStoreDepartmentView)).
 		Get("/cost-centers", refH.ListCostCenters)
@@ -52,7 +53,8 @@ func RegisterRoutes(r chi.Router, refH *RefHandler, itemH *ItemHandler) {
 		Patch("/items/{id}", itemH.Update)
 	r.With(auth.RequirePermission(auth.PermStoreItemDelete)).
 		Delete("/items/{id}", itemH.Delete)
-
+	r.With(auth.RequireAnyPermission(auth.PermStoreItemUpdate, auth.PermStoreVendorManage)).
+		Delete("/items/{id}/vendors/{vendorID}", itemH.DeleteItemVendor)
 	r.With(auth.RequireAnyPermission(auth.PermStoreItemView, auth.PermStoreVendorView)).
 		Get("/items/{id}/vendors", itemH.ListItemVendors)
 	r.With(auth.RequireAnyPermission(auth.PermStoreItemUpdate, auth.PermStoreVendorManage)).

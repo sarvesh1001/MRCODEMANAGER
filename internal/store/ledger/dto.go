@@ -72,13 +72,26 @@ type TransferRequest struct {
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
 }
 
+
+
+type UpsertReorderRuleRequest struct {
+	ItemID       uuid.UUID `json:"item_id"`
+	ReorderPoint float64   `json:"reorder_point"`
+	MaxLevel     *float64  `json:"max_level,omitempty"`
+	SafetyStock  *float64  `json:"safety_stock,omitempty"`
+	LeadTimeDays *int      `json:"lead_time_days,omitempty"`
+	AlertEnabled *bool     `json:"alert_enabled,omitempty"`
+}
 type ListTransactionsFilter struct {
-	GodownID    *int64 // nil means ALL (when X-Location-ID: ALL)
+	GodownID    *int64
 	ItemID      *uuid.UUID
 	TxnType     string
 	BatchNo     string
+	Search      string
 	From        *time.Time
 	To          *time.Time
+	CursorTS    *time.Time
+	CursorID    *uuid.UUID
 	OwnOnly     bool
 	ActorUserID uuid.UUID
 	OwnPersonID *uuid.UUID
@@ -93,12 +106,5 @@ type ListTransactionsResponse struct {
 	Offset      int                 `json:"offset"`
 	HasNext     bool                `json:"has_next"`
 	HasPrevious bool                `json:"has_previous"`
-}
-type UpsertReorderRuleRequest struct {
-	ItemID       uuid.UUID `json:"item_id"`
-	ReorderPoint float64   `json:"reorder_point"`
-	MaxLevel     *float64  `json:"max_level,omitempty"`
-	SafetyStock  *float64  `json:"safety_stock,omitempty"`
-	LeadTimeDays *int      `json:"lead_time_days,omitempty"`
-	AlertEnabled *bool     `json:"alert_enabled,omitempty"`
+	NextCursor  string              `json:"next_cursor,omitempty"`
 }

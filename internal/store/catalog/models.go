@@ -91,12 +91,16 @@ type Item struct {
 	IsActive            bool       `json:"is_active"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
+	ApprovalThresholdQty *float64 `json:"approval_threshold_qty,omitempty"`
+
 }
 
 type ItemVendor struct {
 	ItemID         uuid.UUID  `json:"item_id"`
+	ItemName       string     `json:"item_name,omitempty"`
+	BaseUOM        string     `json:"base_uom,omitempty"`
 	VendorID       uuid.UUID  `json:"vendor_id"`
-	VendorName     string     `json:"vendor_name"`
+	VendorName     string     `json:"vendor_name,omitempty"`
 	LastRate       *float64   `json:"last_rate,omitempty"`
 	LastPurchaseAt *time.Time `json:"last_purchase_at,omitempty"`
 	LeadTimeDays   *int       `json:"lead_time_days,omitempty"`

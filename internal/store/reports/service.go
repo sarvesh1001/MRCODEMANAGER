@@ -15,6 +15,21 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 )
 
+const (
+	// reportReadTimeout is a per-request upper bound on report queries. Reports
+	// fan out over large joins and can be misused (e.g. year-wide ranges) —
+	// 15s is generous for a store-scale company and cheap insurance against
+	// slow queries pinning a read-pool connection indefinitely. Callers that
+	// genuinely need longer can pass an outer context; whichever deadline is
+	// shorter wins.
+	reportReadTimeout = 15 * time.Second
+
+	// maxReportRangeDays caps user-supplied from/to so a single request cannot
+	// force a full-table scan against years of history. 366 days = a full
+	// calendar year including leap-day.
+	maxReportRangeDays = 366
+)
+
 type Service struct {
 	db   *db.Client
 	repo *Repository
@@ -22,6 +37,12 @@ type Service struct {
 
 func NewService(dbClient *db.Client, repo *Repository) *Service {
 	return &Service{db: dbClient, repo: repo}
+}
+
+// readCtx applies the standard report read timeout. Every public report method
+// calls this once at the top and defers cancel.
+func (s *Service) readCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, reportReadTimeout)
 }
 
 type resolvedRange struct {
@@ -34,7 +55,7 @@ type resolvedRange struct {
 }
 
 func (s *Service) resolveRange(ctx context.Context, companyID int64, fromStr, toStr string) (*resolvedRange, error) {
-	tz, loc := s.repo.GetCompanyTimezone(ctx, s.db.DBTX(), companyID)
+	tz, loc := s.repo.GetCompanyTimezone(ctx, s.db.ReadDBTX(), companyID)
 	nowLocal := time.Now().In(loc)
 	localToday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
 
@@ -58,6 +79,10 @@ func (s *Service) resolveRange(ctx context.Context, companyID int64, fromStr, to
 	if fromDate.After(toDate) {
 		return nil, apperr.Validation("INVALID_DATE_RANGE", "from must be <= to")
 	}
+	if toDate.Sub(fromDate) > maxReportRangeDays*24*time.Hour {
+		return nil, apperr.Validation("INVALID_DATE_RANGE",
+			fmt.Sprintf("date range must not exceed %d days", maxReportRangeDays))
+	}
 
 	fromLocal := time.Date(fromDate.Year(), fromDate.Month(), fromDate.Day(), 0, 0, 0, 0, loc)
 	toExclusiveLocal := time.Date(toDate.Year(), toDate.Month(), toDate.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1)
@@ -78,7 +103,10 @@ func (s *Service) resolveRange(ctx context.Context, companyID int64, fromStr, to
 
 // #1 Leak / Shrinkage Report
 func (s *Service) LeakReport(ctx context.Context, companyID int64, godownID *int64, fromStr, toStr string) (*LeakReport, error) {
-	enabled, err := s.repo.IsPlanFeatureEnabled(ctx, s.db.DBTX(), companyID, "leak_report")
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
+	enabled, err := s.repo.IsPlanFeatureEnabled(ctx, s.db.ReadDBTX(), companyID, "leak_report")
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +117,7 @@ func (s *Service) LeakReport(ctx context.Context, companyID int64, godownID *int
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryLeakItems(ctx, s.db.DBTX(), companyID, godownID, rng.fromUTC, rng.toExclusiveUTC)
+	items, err := s.repo.QueryLeakItems(ctx, s.db.ReadDBTX(), companyID, godownID, rng.fromUTC, rng.toExclusiveUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -152,11 +180,14 @@ func (s *Service) LeakReport(ctx context.Context, companyID int64, godownID *int
 
 // #2 Consumption Per Unit Produced
 func (s *Service) ConsumptionPerUnitReport(ctx context.Context, companyID int64, godownID *int64, lineID *uuid.UUID, fromStr, toStr string) (*ConsumptionPerUnitReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	rng, err := s.resolveRange(ctx, companyID, fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
-	lines, items, err := s.repo.QueryConsumptionPerUnit(ctx, s.db.DBTX(), companyID, godownID, lineID, rng.fromDate, rng.toDate)
+	lines, items, err := s.repo.QueryConsumptionPerUnit(ctx, s.db.ReadDBTX(), companyID, godownID, lineID, rng.fromDate, rng.toDate)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +216,10 @@ func (s *Service) ConsumptionPerUnitReport(ctx context.Context, companyID int64,
 
 // #3 Stock Valuation
 func (s *Service) ValuationReport(ctx context.Context, companyID int64, godownID *int64, categoryID *uuid.UUID) (*ValuationReport, error) {
-	items, err := s.repo.QueryValuation(ctx, s.db.DBTX(), companyID, godownID, categoryID)
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
+	items, err := s.repo.QueryValuation(ctx, s.db.ReadDBTX(), companyID, godownID, categoryID)
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +245,9 @@ func (s *Service) ValuationReport(ctx context.Context, companyID int64, godownID
 
 // #4 Daily / Monthly Consumption
 func (s *Service) ConsumptionReport(ctx context.Context, companyID int64, granularity string, godownID *int64, itemID, costCenterID *uuid.UUID, fromStr, toStr string) (*ConsumptionReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	gran := strings.ToLower(strings.TrimSpace(granularity))
 	if gran == "" {
 		gran = "daily"
@@ -222,7 +259,7 @@ func (s *Service) ConsumptionReport(ctx context.Context, companyID int64, granul
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.repo.QueryConsumption(ctx, s.db.DBTX(), companyID, gran, godownID, itemID, costCenterID, rng.fromDate, rng.toDate)
+	rows, err := s.repo.QueryConsumption(ctx, s.db.ReadDBTX(), companyID, gran, godownID, itemID, costCenterID, rng.fromDate, rng.toDate)
 	if err != nil {
 		return nil, err
 	}
@@ -245,10 +282,13 @@ func (s *Service) ConsumptionReport(ctx context.Context, companyID int64, granul
 
 // #5 Dead Stock
 func (s *Service) DeadstockReport(ctx context.Context, companyID int64, godownID *int64, days int) (*DeadstockReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	if days <= 0 {
 		days = 60
 	}
-	items, err := s.repo.QueryDeadstock(ctx, s.db.DBTX(), companyID, godownID, days)
+	items, err := s.repo.QueryDeadstock(ctx, s.db.ReadDBTX(), companyID, godownID, days)
 	if err != nil {
 		return nil, err
 	}
@@ -271,11 +311,14 @@ func (s *Service) DeadstockReport(ctx context.Context, companyID int64, godownID
 
 // #6 ABC Consumption
 func (s *Service) ABCConsumptionReport(ctx context.Context, companyID int64, godownID *int64, fromStr, toStr string) (*ABCConsumptionReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	rng, err := s.resolveRange(ctx, companyID, fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryABCConsumption(ctx, s.db.DBTX(), companyID, godownID, rng.fromDate, rng.toDate)
+	items, err := s.repo.QueryABCConsumption(ctx, s.db.ReadDBTX(), companyID, godownID, rng.fromDate, rng.toDate)
 	if err != nil {
 		return nil, err
 	}
@@ -334,11 +377,14 @@ func (s *Service) ABCConsumptionReport(ctx context.Context, companyID int64, god
 
 // #7 Stock Movement Register
 func (s *Service) StockMovementReport(ctx context.Context, companyID int64, godownID *int64, itemID *uuid.UUID, fromStr, toStr string) (*StockMovementReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	rng, err := s.resolveRange(ctx, companyID, fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryStockMovement(ctx, s.db.DBTX(), companyID, godownID, itemID, rng.fromUTC, rng.toExclusiveUTC)
+	items, err := s.repo.QueryStockMovement(ctx, s.db.ReadDBTX(), companyID, godownID, itemID, rng.fromUTC, rng.toExclusiveUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +406,10 @@ func (s *Service) StockMovementReport(ctx context.Context, companyID int64, godo
 
 // #8 Vendor Rate Comparison
 func (s *Service) VendorComparisonReport(ctx context.Context, companyID int64, godownID *int64, itemID *uuid.UUID, fromStr, toStr string) (*VendorComparisonReport, error) {
-	enabled, err := s.repo.IsPlanFeatureEnabled(ctx, s.db.DBTX(), companyID, "vendor_comparison")
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
+	enabled, err := s.repo.IsPlanFeatureEnabled(ctx, s.db.ReadDBTX(), companyID, "vendor_comparison")
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +420,7 @@ func (s *Service) VendorComparisonReport(ctx context.Context, companyID int64, g
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryVendorComparison(ctx, s.db.DBTX(), companyID, godownID, itemID, rng.fromUTC, rng.toExclusiveUTC)
+	items, err := s.repo.QueryVendorComparison(ctx, s.db.ReadDBTX(), companyID, godownID, itemID, rng.fromUTC, rng.toExclusiveUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -411,11 +460,14 @@ func (s *Service) VendorComparisonReport(ctx context.Context, companyID int64, g
 
 // #9 Reorder & Stock-Out Risk
 func (s *Service) ReorderStatusReport(ctx context.Context, companyID int64, godownID *int64, alertsOnly bool) (*ReorderStatusReport, error) {
-	_, loc := s.repo.GetCompanyTimezone(ctx, s.db.DBTX(), companyID)
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
+	_, loc := s.repo.GetCompanyTimezone(ctx, s.db.ReadDBTX(), companyID)
 	nowLocal := time.Now().In(loc)
 	localToday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
 
-	items, err := s.repo.QueryReorderStatus(ctx, s.db.DBTX(), companyID, godownID, localToday, alertsOnly)
+	items, err := s.repo.QueryReorderStatus(ctx, s.db.ReadDBTX(), companyID, godownID, localToday, alertsOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -449,11 +501,14 @@ func (s *Service) ReorderStatusReport(ctx context.Context, companyID int64, godo
 
 // #10 Approvals Exception Report
 func (s *Service) ApprovalsReport(ctx context.Context, companyID int64, godownID *int64, status, reqType, fromStr, toStr string) (*ApprovalsReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	rng, err := s.resolveRange(ctx, companyID, fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryApprovals(ctx, s.db.DBTX(), companyID, godownID, status, reqType, rng.fromUTC, rng.toExclusiveUTC)
+	items, err := s.repo.QueryApprovals(ctx, s.db.ReadDBTX(), companyID, godownID, status, reqType, rng.fromUTC, rng.toExclusiveUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -494,8 +549,11 @@ func (s *Service) ApprovalsReport(ctx context.Context, companyID int64, godownID
 
 // Person Consumption Report
 func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID *int64, personID, costCenterID, itemID *uuid.UUID, fromStr, toStr string) (*PersonConsumptionReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	if !actor.Mask.Has(auth.PermStoreConsumptionViewAll) {
-		pid, err := s.repo.GetPersonIDByUserID(ctx, s.db.DBTX(), actor.CompanyID, actor.UserID)
+		pid, err := s.repo.GetPersonIDByUserID(ctx, s.db.ReadDBTX(), actor.CompanyID, actor.UserID)
 		if err != nil {
 			return nil, err
 		}
@@ -516,7 +574,7 @@ func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.repo.QueryByPerson(ctx, s.db.DBTX(), actor.CompanyID, godownID, personID, costCenterID, itemID, rng.fromUTC, rng.toExclusiveUTC)
+	items, err := s.repo.QueryByPerson(ctx, s.db.ReadDBTX(), actor.CompanyID, godownID, personID, costCenterID, itemID, rng.fromUTC, rng.toExclusiveUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -540,17 +598,28 @@ func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID
 
 // Batch Traceability Report (BATCH-112)
 func (s *Service) ByBatchReport(ctx context.Context, companyID int64, godownID *int64, itemID *uuid.UUID, batchNo, fromStr, toStr string) (*BatchTraceReport, error) {
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
 	rng, err := s.resolveRange(ctx, companyID, fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
-	summary, trail, err := s.repo.QueryByBatch(ctx, s.db.DBTX(), companyID, godownID, itemID, strings.TrimSpace(batchNo), rng.fromUTC, rng.toExclusiveUTC)
+	summary, trail, outputs, err := s.repo.QueryByBatch(
+		ctx, s.db.ReadDBTX(), companyID, godownID, itemID,
+		strings.TrimSpace(batchNo),
+		rng.fromUTC, rng.toExclusiveUTC,
+		rng.fromDate, rng.toDate,
+	)
 	if err != nil {
 		return nil, err
 	}
-	var totalQty, unpricedQty float64
+
+	// ── Material cost & pricing honesty (unchanged semantics) ──
+	var totalQty, unpricedQty, totalCost float64
 	unpricedItems := map[uuid.UUID]bool{}
 	for _, sm := range summary {
+		totalCost += sm.NetValue
 		if sm.NetQty > 0 {
 			totalQty += sm.NetQty
 		}
@@ -559,22 +628,51 @@ func (s *Service) ByBatchReport(ctx context.Context, companyID int64, godownID *
 			unpricedItems[sm.ItemID] = true
 		}
 	}
-	return &BatchTraceReport{
-		Range:   rng.dr,
-		BatchNo: strings.ToUpper(strings.TrimSpace(batchNo)),
-		Pricing: buildPricingHonesty(totalQty, unpricedQty, len(unpricedItems)),
-		Summary: summary,
-		Trail:   trail,
-	}, nil
+
+	// ── Production side: produced / rejected / good units ──
+	var totalProd, totalRej int64
+	for _, oe := range outputs {
+		totalProd += int64(oe.QuantityProduced)
+		totalRej += int64(oe.QuantityRejected)
+	}
+	goodUnits := totalProd - totalRej
+	if goodUnits < 0 {
+		goodUnits = 0
+	}
+
+	rpt := &BatchTraceReport{
+		Range:             rng.dr,
+		BatchNo:           strings.ToUpper(strings.TrimSpace(batchNo)),
+		TotalMaterialCost: round2(totalCost),
+		TotalProduced:     totalProd,
+		TotalRejected:     totalRej,
+		GoodUnits:         goodUnits,
+		Pricing:           buildPricingHonesty(totalQty, unpricedQty, len(unpricedItems)),
+		Summary:           summary,
+		Output:            outputs,
+		Trail:             trail,
+	}
+	if totalProd > 0 {
+		cpu := round4(rpt.TotalMaterialCost / float64(totalProd))
+		rpt.CostPerUnit = &cpu
+	}
+	if goodUnits > 0 {
+		cpgu := round4(rpt.TotalMaterialCost / float64(goodUnits))
+		rpt.CostPerGoodUnit = &cpgu
+	}
+	return rpt, nil
 }
 
 // Missing-Price Honesty Audit
 func (s *Service) MissingPricesReport(ctx context.Context, companyID int64, godownID *int64) (*MissingPriceReport, error) {
-	_, loc := s.repo.GetCompanyTimezone(ctx, s.db.DBTX(), companyID)
+	ctx, cancel := s.readCtx(ctx)
+	defer cancel()
+
+	_, loc := s.repo.GetCompanyTimezone(ctx, s.db.ReadDBTX(), companyID)
 	nowLocal := time.Now().In(loc)
 	localToday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
 
-	items, err := s.repo.QueryMissingPrices(ctx, s.db.DBTX(), companyID, godownID, localToday)
+	items, err := s.repo.QueryMissingPrices(ctx, s.db.ReadDBTX(), companyID, godownID, localToday)
 	if err != nil {
 		return nil, err
 	}

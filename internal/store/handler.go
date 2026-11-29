@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
 	"github.com/bhavikachhabra/mr-store-manager/internal/handler"
@@ -98,14 +99,37 @@ func (h *Handler) UpdateRolePermissions(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) ListEmployees(w http.ResponseWriter, r *http.Request) {
 	actor := h.MustActor(r.Context())
-	emps, err := h.svc.ListEmployees(r.Context(), actor)
+
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	search := strings.TrimSpace(r.URL.Query().Get("q"))
+
+	if status == "" {
+		status = "active"
+	}
+
+	if status != "active" && status != "inactive" && status != "all" {
+		h.FailMsg(
+			w,
+			http.StatusBadRequest,
+			"INVALID_EMPLOYEE_STATUS",
+			"status must be active, inactive, or all",
+		)
+		return
+	}
+
+	emps, err := h.svc.ListEmployees(
+		r.Context(),
+		actor,
+		status,
+		search,
+	)
 	if err != nil {
 		h.Fail(w, err)
 		return
 	}
+
 	h.Success(w, emps)
 }
-
 func (h *Handler) CreateEmployee(w http.ResponseWriter, r *http.Request) {
 	var req CreateEmployeeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

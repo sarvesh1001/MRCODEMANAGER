@@ -195,6 +195,16 @@ func (r *Repository) QueryConsumptionPerUnit(
 		args = append(args, *lineID)
 	}
 
+	// When a single godown is selected, prod has no godown filter (output_entries
+	// are per-line, not per-godown), so FULL OUTER JOIN would surface lines that
+	// produced but had zero consumption in the selected godown. RIGHT JOIN keeps
+	// only lines with consumption rows in scope, which is the intended semantics
+	// for a godown-filtered view.
+	joinType := "FULL OUTER JOIN"
+	if godownID != nil {
+		joinType = "RIGHT JOIN"
+	}
+
 	lineSQL := fmt.Sprintf(`
 		WITH prod AS (
 			SELECT oe.line_id,
@@ -219,10 +229,10 @@ func (r *Repository) QueryConsumptionPerUnit(
 		       COALESCE(c.total_value, 0) AS total_value,
 		       COALESCE(c.unpriced_qty, 0) AS unpriced_qty
 		FROM prod p
-		FULL OUTER JOIN cons c ON c.line_id = p.line_id
+		%s cons c ON c.line_id = p.line_id
 		JOIN cost_centers cc ON cc.id = COALESCE(p.line_id, c.line_id)
 		ORDER BY total_produced DESC, total_value DESC, cc.name ASC
-	`, lineCondOE, godownCond, lineCondCC)
+	`, lineCondOE, godownCond, lineCondCC, joinType)
 
 	lRows, err := q.Query(ctx, lineSQL, args...)
 	if err != nil {
@@ -721,6 +731,14 @@ func (r *Repository) QueryVendorComparison(
 
 // ── #9 Reorder & Stock-Out Risk ──────────────────────────────────────────────
 
+// QueryReorderStatus previously enumerated every (item, godown) pair where a
+// reorder point existed — including godowns that had never stocked the item
+// and had no rule configured for it. For a company with N godowns and M items
+// that produced M×N rows of noise, most of them meaningless "0-qty, out of
+// stock" alerts for secondary warehouses. The added predicate matches
+// ListLowStock in ledger/repository.go and keeps only pairs that have a real
+// relationship: a configured rule, existing stock_balance, or the default
+// godown.
 func (r *Repository) QueryReorderStatus(ctx context.Context, q db.DBTX, companyID int64, godownID *int64, localToday time.Time, alertsOnly bool) ([]ReorderStatusRow, error) {
 	since30 := localToday.AddDate(0, 0, -29)
 	where := []string{
@@ -729,6 +747,11 @@ func (r *Repository) QueryReorderStatus(ctx context.Context, q db.DBTX, companyI
 		"cl.company_id = $1",
 		"cl.active = true",
 		"COALESCE(rr.reorder_point, i.reorder_point) > 0",
+		// Only surface (item, godown) pairs with an actual relationship — a
+		// reorder rule was configured, stock was recorded, or the godown is
+		// the default. Prevents secondary godowns from drowning the report in
+		// 0-qty phantom alerts for items they have never stocked or configured.
+		"(rr.id IS NOT NULL OR sb.item_id IS NOT NULL OR cl.is_default = true)",
 	}
 	args := []any{companyID, since30, localToday}
 	idx := 4
@@ -986,7 +1009,8 @@ func (r *Repository) QueryByBatch(
 	itemID *uuid.UUID,
 	batchNo string,
 	fromUTC, toExclusiveUTC time.Time,
-) ([]BatchSummaryRow, []BatchTrailRow, error) {
+	fromDate, toDate time.Time,
+) ([]BatchSummaryRow, []BatchTrailRow, []BatchOutputRow, error) {
 	where := []string{
 		"st.company_id = $1",
 		"st.batch_no IS NOT NULL",
@@ -1032,7 +1056,7 @@ func (r *Repository) QueryByBatch(
 		ORDER BY last_issued_at DESC, st.batch_no ASC, i.name ASC
 	`, args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("query batch summary: %w", err)
+		return nil, nil, nil, fmt.Errorf("query batch summary: %w", err)
 	}
 	defer sumRows.Close()
 
@@ -1044,12 +1068,12 @@ func (r *Repository) QueryByBatch(
 			&row.TxnCount, &row.QtyIssued, &row.QtyReturned, &row.NetQty, &row.NetValue,
 			&row.UnpricedQty, &row.RecipientsCount, &row.FirstIssuedAt, &row.LastIssuedAt,
 		); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		summary = append(summary, row)
 	}
 	if err := sumRows.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	trailRows, err := q.Query(ctx, `
@@ -1066,7 +1090,7 @@ func (r *Repository) QueryByBatch(
 		LIMIT 500
 	`, args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("query batch trail: %w", err)
+		return nil, nil, nil, fmt.Errorf("query batch trail: %w", err)
 	}
 	defer trailRows.Close()
 
@@ -1079,11 +1103,57 @@ func (r *Repository) QueryByBatch(
 			&row.IssuedToType, &row.IssuedToName, &row.ReferenceNo,
 			&row.IsReversed, &row.ServerTimestamp,
 		); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		trail = append(trail, row)
 	}
-	return summary, trail, trailRows.Err()
+	if err := trailRows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Production outputs tied to the same batch, filtered by entry_date
+	// (which is the plant-local business day, unlike stock_transactions
+	// which are filtered by server_timestamp UTC).
+	outWhere := []string{
+		"oe.company_id = $1",
+		"oe.batch_no IS NOT NULL",
+		"oe.entry_date >= $2",
+		"oe.entry_date <= $3",
+	}
+	outArgs := []any{companyID, fromDate, toDate}
+	if batchNo != "" {
+		outWhere = append(outWhere, "oe.batch_no ILIKE $4")
+		outArgs = append(outArgs, strings.ToUpper(batchNo)+"%")
+	}
+
+	outRows, err := q.Query(ctx, `
+		SELECT oe.id, oe.batch_no, oe.line_id, cc.name,
+		       to_char(oe.entry_date, 'YYYY-MM-DD'), oe.shift, oe.style_code,
+		       oe.quantity_produced, oe.quantity_rejected
+		FROM output_entries oe
+		JOIN cost_centers cc ON cc.id = oe.line_id
+		WHERE `+strings.Join(outWhere, " AND ")+`
+		ORDER BY oe.entry_date DESC, oe.created_at DESC
+		LIMIT 200
+	`, outArgs...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("query batch output: %w", err)
+	}
+	defer outRows.Close()
+
+	outputs := []BatchOutputRow{}
+	for outRows.Next() {
+		var row BatchOutputRow
+		if err := outRows.Scan(
+			&row.EntryID, &row.BatchNo, &row.LineID, &row.LineName,
+			&row.EntryDate, &row.Shift, &row.StyleCode,
+			&row.QuantityProduced, &row.QuantityRejected,
+		); err != nil {
+			return nil, nil, nil, err
+		}
+		outputs = append(outputs, row)
+	}
+	return summary, trail, outputs, outRows.Err()
 }
 
 // ── Missing-Price Honesty Audit ──────────────────────────────────────────────
@@ -1093,10 +1163,15 @@ func (r *Repository) QueryMissingPrices(ctx context.Context, q db.DBTX, companyI
 	args := []any{companyID, since30, localToday}
 	godownFilterSB := ""
 	godownFilterDC := ""
+	// When scoped to one godown, drop items that have no presence in that godown
+	// and no unpriced consumption in that godown — otherwise the count reports
+	// items that are missing prices globally but irrelevant to the selected store.
+	godownHaveActivity := ""
 	if godownID != nil {
 		args = append(args, *godownID)
 		godownFilterSB = " AND sb.godown_id = $4"
 		godownFilterDC = " AND dc.godown_id = $4"
+		godownHaveActivity = " AND (COALESCE(b.qty_on_hand, 0) > 0 OR COALESCE(c.unpriced_30d, 0) > 0)"
 	}
 
 	sql := fmt.Sprintf(`
@@ -1124,13 +1199,14 @@ func (r *Repository) QueryMissingPrices(ctx context.Context, q db.DBTX, companyI
 		LEFT JOIN cons c ON c.item_id = i.id
 		WHERE i.company_id = $1
 		  AND i.is_active = true
+		  %s
 		  AND (
 		      (i.moving_avg_rate IS NULL AND i.last_purchase_rate IS NULL)
 		      OR COALESCE(b.unpriced_bal, 0) > 0
 		      OR COALESCE(c.unpriced_30d, 0) > 0
 		  )
 		ORDER BY (COALESCE(b.qty_on_hand, 0) + COALESCE(c.unpriced_30d, 0)) DESC, i.name ASC
-	`, godownFilterSB, godownFilterDC)
+	`, godownFilterSB, godownFilterDC, godownHaveActivity)
 
 	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {

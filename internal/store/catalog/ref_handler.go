@@ -199,3 +199,16 @@ func (h *RefHandler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Success(w, out)
 }
+func (h *RefHandler) ListVendorItems(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.UUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	items, err := h.svc.ListVendorItems(r.Context(), actor.CompanyID, id)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
+}

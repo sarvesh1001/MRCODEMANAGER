@@ -251,3 +251,18 @@ func scanApproval(row interface{ Scan(...any) error }) (*ApprovalRequest, error)
 	}
 	return &ar, nil
 }
+func (r *Repository) GetItemApprovalThresholdQty(ctx context.Context, q db.DBTX, companyID int64, itemID uuid.UUID) (*float64, error) {
+	var qty *float64
+	err := q.QueryRow(ctx, `
+		SELECT approval_threshold_qty
+		FROM items
+		WHERE company_id = $1 AND id = $2
+	`, companyID, itemID).Scan(&qty)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get item approval_threshold_qty: %w", err)
+	}
+	return qty, nil
+}

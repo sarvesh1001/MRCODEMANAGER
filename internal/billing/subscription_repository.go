@@ -150,6 +150,8 @@ func (r *SubscriptionRepository) ListByCompanyID(ctx context.Context, q db.DBTX,
 
 type UpdateSubscriptionParams struct {
 	PlanCode          *PlanCode
+	BillingCycle      *BillingCycle
+	DurationDays      *int
 	Status            *SubscriptionStatus
 	PeriodStart       *time.Time
 	PeriodEnd         *time.Time
@@ -162,12 +164,16 @@ type UpdateSubscriptionParams struct {
 
 func (r *SubscriptionRepository) Update(ctx context.Context, q db.DBTX, subID uuid.UUID, p UpdateSubscriptionParams) error {
 	var (
-		planCode, status             *string
+		planCode, status, cycleStr   *string
 		cancelAtPeriodEnd, autoRenew *bool
 	)
 	if p.PlanCode != nil {
 		s := string(*p.PlanCode)
 		planCode = &s
+	}
+	if p.BillingCycle != nil {
+		s := string(*p.BillingCycle)
+		cycleStr = &s
 	}
 	if p.Status != nil {
 		s := string(*p.Status)
@@ -179,19 +185,21 @@ func (r *SubscriptionRepository) Update(ctx context.Context, q db.DBTX, subID uu
 	tag, err := q.Exec(ctx, `
 		UPDATE subscriptions SET
 			plan_code             = COALESCE($2, plan_code),
-			status                = COALESCE($3, status),
-			period_start          = COALESCE($4, period_start),
-			period_end            = COALESCE($5, period_end),
-			price_locked_in       = COALESCE($6, price_locked_in),
-			auto_renew            = COALESCE($7, auto_renew),
-			cancel_at_period_end  = COALESCE($8, cancel_at_period_end),
-			canceled_at           = COALESCE($9, canceled_at),
-			cancel_reason         = COALESCE($10, cancel_reason),
+			billing_cycle         = COALESCE($3, billing_cycle),
+			duration_days         = COALESCE($4, duration_days),
+			status                = COALESCE($5, status),
+			period_start          = COALESCE($6, period_start),
+			period_end            = COALESCE($7, period_end),
+			price_locked_in       = COALESCE($8, price_locked_in),
+			auto_renew            = COALESCE($9, auto_renew),
+			cancel_at_period_end  = COALESCE($10, cancel_at_period_end),
+			canceled_at           = COALESCE($11, canceled_at),
+			cancel_reason         = COALESCE($12, cancel_reason),
 			updated_at            = now()
 		WHERE subscription_id = $1
 	`,
 		subID,
-		planCode, status,
+		planCode, cycleStr, p.DurationDays, status,
 		p.PeriodStart, p.PeriodEnd,
 		p.PriceLockedIn, autoRenew,
 		cancelAtPeriodEnd,
@@ -215,8 +223,6 @@ func (r *SubscriptionRepository) Update(ctx context.Context, q db.DBTX, subID uu
 //
 // SubscriptionID nil = free plan (no subscription row). If a subscription exists,
 // always pass its ID (even on immediate cancel — you want it discoverable).
-// CompanyCacheUpdate pushes subscription state onto companies for fast reads
-// by auth middleware + ResolveLimits.
 //
 // PlanCode is the effective plan after the transition. Critical — ResolveLimits
 // reads companies.plan first; if you forget this field, plan changes silently
@@ -303,6 +309,7 @@ func (r *SubscriptionRepository) AppendEvent(ctx context.Context, q db.DBTX, p A
 	}
 	return nil
 }
+
 func (r *SubscriptionRepository) ListEventsByCompanyID(ctx context.Context, q db.DBTX, companyID int64, limit int) ([]*SubscriptionEvent, error) {
 	if limit <= 0 {
 		limit = 50

@@ -347,3 +347,9 @@ func isValidCostCenterType(s string) bool {
 	}
 	return false
 }
+func (s *RefService) ListVendorItems(ctx context.Context, companyID int64, vendorID uuid.UUID) ([]*ItemVendor, error) {
+	if _, err := s.repo.GetVendorByID(ctx, s.db.DBTX(), companyID, vendorID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListVendorItems(ctx, s.db.DBTX(), companyID, vendorID)
+}

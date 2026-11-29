@@ -66,7 +66,17 @@ func (s *Service) MaybeCreateIssueApproval(ctx context.Context, tx pgx.Tx, txn *
 	if err != nil {
 		return err
 	}
-	qtyTrigger := settings.ApprovalThresholdQty != nil && *settings.ApprovalThresholdQty > 0 && txn.Quantity >= *settings.ApprovalThresholdQty
+	itemQtyThreshold, err := s.repo.GetItemApprovalThresholdQty(ctx, tx, actor.CompanyID, txn.ItemID)
+	if err != nil {
+		return err
+	}
+
+	effectiveQtyThreshold := settings.ApprovalThresholdQty
+	if itemQtyThreshold != nil {
+		effectiveQtyThreshold = itemQtyThreshold
+	}
+
+	qtyTrigger := effectiveQtyThreshold != nil && *effectiveQtyThreshold > 0 && txn.Quantity >= *effectiveQtyThreshold
 	amtTrigger := settings.ApprovalThresholdAmount != nil && *settings.ApprovalThresholdAmount > 0 && txn.Value != nil && *txn.Value >= *settings.ApprovalThresholdAmount
 	if !qtyTrigger && !amtTrigger {
 		return nil

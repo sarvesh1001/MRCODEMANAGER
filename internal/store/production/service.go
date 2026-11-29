@@ -43,6 +43,9 @@ func (s *Service) Create(ctx context.Context, req CreateOutputRequest, actor aut
 	if req.StyleCode != nil && len(strings.TrimSpace(*req.StyleCode)) > 50 {
 		return nil, apperr.Validation("INVALID_STYLE_CODE", "style_code must be <= 50 characters")
 	}
+	if req.BatchNo != nil && len(strings.TrimSpace(*req.BatchNo)) > 100 {
+		return nil, apperr.Validation("INVALID_BATCH_NO", "batch_no must be <= 100 characters")
+	}
 
 	entryUUID := uuid.New()
 	if req.ClientUUID != nil && *req.ClientUUID != uuid.Nil {
@@ -98,6 +101,7 @@ func (s *Service) Create(ctx context.Context, req CreateOutputRequest, actor aut
 			LineID:           req.LineID,
 			Shift:            trimPtr(req.Shift),
 			StyleCode:        trimUpperPtr(req.StyleCode),
+			BatchNo:          trimUpperPtr(req.BatchNo),
 			QuantityProduced: req.QuantityProduced,
 			QuantityRejected: req.QuantityRejected,
 			Notes:            trimPtr(req.Notes),
@@ -156,6 +160,10 @@ func (s *Service) GetByID(ctx context.Context, companyID int64, id uuid.UUID) (*
 
 func (s *Service) List(ctx context.Context, companyID int64, f ListFilter) ([]*OutputEntry, int64, int64, int64, error) {
 	return s.repo.List(ctx, s.db.DBTX(), companyID, f)
+}
+
+func (s *Service) ListRecentBatches(ctx context.Context, companyID int64, search string, limit int) ([]BatchChoice, error) {
+	return s.repo.ListRecentBatches(ctx, s.db.DBTX(), companyID, search, limit)
 }
 
 func trimPtr(p *string) *string {

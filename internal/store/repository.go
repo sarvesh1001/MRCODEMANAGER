@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/crypto"
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
@@ -25,13 +26,11 @@ func NewRepository(cm *crypto.Manager) *Repository {
 }
 
 func (r *Repository) LockCompany(ctx context.Context, tx pgx.Tx, companyID int64) error {
-	var id int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM companies WHERE id = $1 FOR UPDATE`, companyID).Scan(&id); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, 1)`, companyID); err != nil {
 		return fmt.Errorf("lock company: %w", err)
 	}
 	return nil
 }
-
 func (r *Repository) CountActiveEmployees(ctx context.Context, q db.DBTX, companyID int64) (int64, error) {
 	var n int64
 	err := q.QueryRow(ctx, `
@@ -123,13 +122,44 @@ func (r *Repository) ListRoles(ctx context.Context, q db.DBTX, companyID int64) 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, role := range out {
-		perms, err := r.listRolePermissionNames(ctx, q, role.RoleID)
+
+	// N+1 fix: fetch all permissions for every role in a single query.
+	// Ordering by p.bit_index ASC preserves the per-role permission ordering
+	// that the previous per-role queries produced.
+	if len(out) > 0 {
+		roleIDs := make([]uuid.UUID, len(out))
+		byID := make(map[uuid.UUID]*CompanyRole, len(out))
+		for i, role := range out {
+			roleIDs[i] = role.RoleID
+			role.Permissions = []string{}
+			byID[role.RoleID] = role
+		}
+		pRows, err := q.Query(ctx, `
+			SELECT crp.role_id, p.permission_name
+			FROM company_role_permissions crp
+			JOIN permissions p ON p.permission_id = crp.permission_id
+			WHERE crp.role_id = ANY($1::uuid[])
+			ORDER BY p.bit_index ASC
+		`, roleIDs)
 		if err != nil {
+			return nil, fmt.Errorf("batch list role permissions: %w", err)
+		}
+		defer pRows.Close()
+		for pRows.Next() {
+			var rid uuid.UUID
+			var pname string
+			if err := pRows.Scan(&rid, &pname); err != nil {
+				return nil, err
+			}
+			if rObj, ok := byID[rid]; ok {
+				rObj.Permissions = append(rObj.Permissions, pname)
+			}
+		}
+		if err := pRows.Err(); err != nil {
 			return nil, err
 		}
-		role.Permissions = perms
 	}
+
 	return out, nil
 }
 
@@ -340,48 +370,121 @@ func (r *Repository) GetEmployee(ctx context.Context, q db.DBTX, companyID int64
 	return emp, nil
 }
 
-func (r *Repository) ListEmployees(ctx context.Context, q db.DBTX, companyID int64) ([]*Employee, error) {
+func (r *Repository) ListEmployees(
+	ctx context.Context,
+	q db.DBTX,
+	companyID int64,
+	status string,
+) ([]*Employee, error) {
+	// Default to active employees when no status is provided.
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		status = "active"
+	}
+
+	// Validate status before executing the query.
+	switch status {
+	case "active", "inactive", "all":
+	default:
+		return nil, fmt.Errorf("invalid employee status: %s", status)
+	}
+
 	rows, err := q.Query(ctx, `
-		SELECT ce.user_id, ce.company_id, u.username, u.full_name,
-		       u.full_name_encrypted, u.full_name_encrypted_dek, u.full_name_key_id,
-		       u.phone_encrypted, u.phone_encrypted_dek, u.phone_key_id,
-		       cr.role_id, cr.role_name, cr.role_level,
-		       ce.employee_code, ce.primary_location_id, ce.location_access_scope,
-		       ce.is_active, ce.joined_at, u.last_login
+		SELECT
+			ce.user_id,
+			ce.company_id,
+			u.username,
+			u.full_name,
+			u.full_name_encrypted,
+			u.full_name_encrypted_dek,
+			u.full_name_key_id,
+			u.phone_encrypted,
+			u.phone_encrypted_dek,
+			u.phone_key_id,
+			cr.role_id,
+			cr.role_name,
+			cr.role_level,
+			ce.employee_code,
+			ce.primary_location_id,
+			ce.location_access_scope,
+			ce.is_active,
+			ce.joined_at,
+			u.last_login
 		FROM company_employees ce
-		JOIN company_users u ON u.user_id = ce.user_id
-		JOIN company_roles cr ON cr.role_id = ce.role_id
+		JOIN company_users u
+			ON u.user_id = ce.user_id
+		JOIN company_roles cr
+			ON cr.role_id = ce.role_id
 		WHERE ce.company_id = $1
-		ORDER BY cr.role_level ASC, ce.joined_at ASC
-	`, companyID)
+		  AND (
+				$2 = 'all'
+				OR ($2 = 'active' AND ce.is_active = true)
+				OR ($2 = 'inactive' AND ce.is_active = false)
+		  )
+		ORDER BY
+			cr.role_level ASC,
+			ce.joined_at ASC
+	`, companyID, status)
 	if err != nil {
 		return nil, fmt.Errorf("list employees: %w", err)
 	}
 	defer rows.Close()
 
-	out := []*Employee{}
+	out := make([]*Employee, 0)
+
 	for rows.Next() {
 		emp, err := r.scanEmployee(rows)
 		if err != nil {
 			return nil, err
 		}
+
 		out = append(out, emp)
 	}
+
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("iterate employees: %w", err)
 	}
+
+	// N+1 fix: fetch location grants for every "selected" scope employee in
+	// one query instead of one per employee. Uses ANY($2::uuid[]) so it's a
+	// single indexed range scan against employee_location_access.
+	var selectedUserIDs []uuid.UUID
+	empByID := make(map[uuid.UUID]*Employee)
 	for _, emp := range out {
 		if emp.LocationScope == "selected" {
-			grants, err := r.listLocationGrants(ctx, q, companyID, emp.UserID)
-			if err != nil {
-				return nil, err
-			}
-			emp.LocationGrants = grants
+			emp.LocationGrants = []LocationGrant{}
+			selectedUserIDs = append(selectedUserIDs, emp.UserID)
+			empByID[emp.UserID] = emp
 		}
 	}
+	if len(selectedUserIDs) > 0 {
+		gRows, err := q.Query(ctx, `
+			SELECT user_id, location_id, access_level
+			FROM employee_location_access
+			WHERE company_id = $1 AND user_id = ANY($2::uuid[])
+			ORDER BY location_id ASC
+		`, companyID, selectedUserIDs)
+		if err != nil {
+			return nil, fmt.Errorf("batch list location grants: %w", err)
+		}
+		defer gRows.Close()
+		for gRows.Next() {
+			var uid uuid.UUID
+			var g LocationGrant
+			if err := gRows.Scan(&uid, &g.LocationID, &g.AccessLevel); err != nil {
+				return nil, err
+			}
+			if emp, ok := empByID[uid]; ok {
+				emp.LocationGrants = append(emp.LocationGrants, g)
+			}
+		}
+		if err := gRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	return out, nil
 }
-
 func (r *Repository) listLocationGrants(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) ([]LocationGrant, error) {
 	rows, err := q.Query(ctx, `
 		SELECT location_id, access_level
@@ -602,4 +705,51 @@ func scanStoreLocation(row interface{ Scan(...any) error }) (*Location, error) {
 		return nil, fmt.Errorf("scan store location: %w", err)
 	}
 	return &l, nil
+}
+
+type UpdateUserParams struct {
+	Username          *string
+	FullName          *string
+	FullNameEncrypted []byte
+	FullNameDEK       *string
+	FullNameKeyID     *uuid.UUID
+	PhoneHash         *string
+	PhoneEncrypted    []byte
+	PhoneDEK          *string
+	PhoneKeyID        *uuid.UUID
+}
+
+func (r *Repository) UpdateCompanyUser(ctx context.Context, tx pgx.Tx, userID uuid.UUID, p UpdateUserParams) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE company_users SET
+			username                = COALESCE($2, username),
+			full_name               = COALESCE($3, full_name),
+			full_name_encrypted     = COALESCE($4, full_name_encrypted),
+			full_name_encrypted_dek = COALESCE($5, full_name_encrypted_dek),
+			full_name_key_id        = COALESCE($6, full_name_key_id),
+			phone_hash              = COALESCE($7, phone_hash),
+			phone_encrypted         = COALESCE($8, phone_encrypted),
+			phone_encrypted_dek     = COALESCE($9, phone_encrypted_dek),
+			phone_key_id            = COALESCE($10, phone_key_id),
+			updated_at              = now()
+		WHERE user_id = $1
+	`,
+		userID,
+		p.Username,
+		p.FullName, p.FullNameEncrypted, p.FullNameDEK, p.FullNameKeyID,
+		p.PhoneHash, p.PhoneEncrypted, p.PhoneDEK, p.PhoneKeyID,
+	)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if strings.Contains(pgErr.ConstraintName, "username") {
+				return ErrUsernameTaken
+			}
+			if strings.Contains(pgErr.ConstraintName, "phone_hash") {
+				return apperr.Conflict("PHONE_ALREADY_IN_USE", "another user with this phone number already exists")
+			}
+		}
+		return fmt.Errorf("update company_user: %w", err)
+	}
+	return nil
 }

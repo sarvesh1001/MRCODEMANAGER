@@ -56,6 +56,8 @@ type ServerConfig struct {
 type DBConfig struct {
 	Host     string
 	Port     int
+	ReadHost string // NEW: optional read-replica host (empty = no replica)
+	ReadPort int    // NEW: optional read-replica port (<=0 falls back to Port)
 	User     string
 	Password string
 	Name     string
@@ -75,6 +77,29 @@ func (d DBConfig) DSN() string {
 		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
 		d.User, d.Password, d.Host, d.Port, d.Name, d.SSLMode,
 	)
+}
+
+// ReadDSN returns the DSN for the read replica. When no replica is
+// configured (ReadHost empty / ReadPort <= 0), it transparently falls
+// back to the primary host/port so callers never have to branch.
+func (d DBConfig) ReadDSN() string {
+	host := d.ReadHost
+	if host == "" {
+		host = d.Host
+	}
+	port := d.ReadPort
+	if port <= 0 {
+		port = d.Port
+	}
+	return fmt.Sprintf(
+		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
+		d.User, d.Password, host, port, d.Name, d.SSLMode,
+	)
+}
+
+// HasReadReplica reports whether a distinct read replica is configured.
+func (d DBConfig) HasReadReplica() bool {
+	return d.ReadHost != ""
 }
 
 type JWTConfig struct {
@@ -186,7 +211,7 @@ func load() (*Config, error) {
 		Env:       environment,
 		LogLevel:  logLevel,
 		LogFormat: logFormat,
-		HTTPAddr:  getEnv("HTTP_ADDR", ":8081"),
+		HTTPAddr:  getEnv("HTTP_ADDR", ":8080"),
 
 		Server: ServerConfig{
 			ReadTimeout:  getEnvAsDuration("SERVER_READ_TIMEOUT", 15*time.Second),
@@ -197,6 +222,8 @@ func load() (*Config, error) {
 		DB: DBConfig{
 			Host:     getEnv("DB_HOST", "localhost"),
 			Port:     getEnvAsInt("DB_PORT", 6432),
+			ReadHost: getEnv("DB_READ_HOST", ""),    // NEW
+			ReadPort: getEnvAsInt("DB_READ_PORT", 0), // NEW
 			User:     mustEnv("DB_USER"),
 			Password: getSecureEnv("DB_PASSWORD", ""),
 			Name:     mustEnv("DB_NAME"),
@@ -266,6 +293,8 @@ func load() (*Config, error) {
 		"http_addr", cfg.HTTPAddr,
 		"db_host", cfg.DB.Host,
 		"db_port", cfg.DB.Port,
+		"db_read_host", cfg.DB.ReadHost, // NEW
+		"db_read_port", cfg.DB.ReadPort, // NEW
 		"db_pool_max", cfg.DB.MaxConns,
 		"jwt_access_ttl", cfg.JWT.AccessTTL,
 		"mpin_max_attempts", cfg.MPIN.MaxAttempts,
@@ -408,6 +437,18 @@ func validateConfig(c *Config) {
 	}
 	if c.DB.MinConns > c.DB.MaxConns {
 		panic(fmt.Sprintf("DB_MIN_CONNS (%d) > DB_MAX_CONNS (%d)", c.DB.MinConns, c.DB.MaxConns))
+	}
+
+	// NEW: read-replica validation. ReadPort only matters when ReadHost is set;
+	// when omitted (<=0) it inherits DB_PORT, so only an explicit out-of-range
+	// value is a hard error.
+	if c.DB.HasReadReplica() {
+		if c.DB.ReadPort < 0 || c.DB.ReadPort > 65535 {
+			panic(fmt.Sprintf("DB_READ_PORT out of range: %d", c.DB.ReadPort))
+		}
+		if c.DB.ReadHost == c.DB.Host && c.DB.ReadPort == c.DB.Port {
+			slog.Warn("DB_READ_HOST/DB_READ_PORT point at the primary — read pool will mirror write traffic")
+		}
 	}
 }
 

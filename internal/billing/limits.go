@@ -5,12 +5,87 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 )
+
+// ============================================================
+// Plan cache — 5-minute TTL, in-memory
+// ============================================================
+//
+// Every limit check (item create, user create, location create, QR scan
+// gating) needs the plan's defaults + features. That's a stable, tiny table
+// (dozens of rows) that changes rarely. Caching it removes a per-request
+// round-trip AND a per-request JSON unmarshal of the features blob, which is
+// the expensive part.
+//
+// The cache is keyed by plan code. Invalidation is TTL-only: a plan edit
+// takes at most 5 minutes to propagate to a running process. That's fine
+// because plan rows are admin-only and effectively immutable in a session;
+// if we ever need instant propagation, add a pub/sub bust on the same key.
+
+const planCacheTTL = 5 * time.Minute
+
+type cachedPlan struct {
+	name      string
+	maxUsers  int
+	maxLocs   int
+	maxItems  int
+	features  Features
+	expiresAt time.Time
+}
+
+var (
+	planCacheMu sync.RWMutex
+	planCache   = map[string]cachedPlan{}
+)
+
+// getPlanCached returns the plan row for planCode, hitting the in-memory cache
+// first. On miss it reads the plans table and populates the cache.
+//
+// Safe for concurrent use. Slight thundering-herd risk on cold miss — acceptable
+// given the table is tiny and the miss window is microseconds.
+func getPlanCached(ctx context.Context, q db.DBTX, planCode string) (cachedPlan, error) {
+	now := time.Now()
+	planCacheMu.RLock()
+	if cp, ok := planCache[planCode]; ok && now.Before(cp.expiresAt) {
+		planCacheMu.RUnlock()
+		return cp, nil
+	}
+	planCacheMu.RUnlock()
+
+	var (
+		cp           cachedPlan
+		planFeatures []byte
+	)
+	err := q.QueryRow(ctx, `
+		SELECT name, max_users, max_locations, max_items, features
+		FROM plans
+		WHERE code = $1
+	`, planCode).Scan(&cp.name, &cp.maxUsers, &cp.maxLocs, &cp.maxItems, &planFeatures)
+	if err == pgx.ErrNoRows {
+		return cachedPlan{}, fmt.Errorf("%w: %q (referenced by company but not in catalog)",
+			ErrPlanNotFound, planCode)
+	}
+	if err != nil {
+		return cachedPlan{}, fmt.Errorf("resolve plan defaults: %w", err)
+	}
+	if len(planFeatures) > 0 {
+		if err := json.Unmarshal(planFeatures, &cp.features); err != nil {
+			return cachedPlan{}, fmt.Errorf("decode plan features: %w", err)
+		}
+	}
+	cp.expiresAt = now.Add(planCacheTTL)
+	planCacheMu.Lock()
+	planCache[planCode] = cp
+	planCacheMu.Unlock()
+	return cp, nil
+}
 
 // ============================================================
 // CompanyLimits — the resolved answer to "what can this company do?"
@@ -59,6 +134,7 @@ func (l CompanyLimits) WithinUserLimit(current int64) bool {
 }
 
 // WithinLocationLimit returns true if current location count is below the cap.
+// Unlimited (-1) always returns true.
 func (l CompanyLimits) WithinLocationLimit(current int64) bool {
 	if l.MaxLocations == -1 {
 		return true
@@ -67,6 +143,7 @@ func (l CompanyLimits) WithinLocationLimit(current int64) bool {
 }
 
 // WithinItemLimit returns true if current item count is below the cap.
+// Unlimited (-1) always returns true.
 func (l CompanyLimits) WithinItemLimit(current int64) bool {
 	if l.MaxItems == -1 {
 		return true
@@ -83,8 +160,11 @@ func (l CompanyLimits) HasFeature(key FeatureKey) bool {
 // ResolveLimits — the one function that always gives the right answer
 // ============================================================
 //
-// ResolveLimits reads companies + plans in one query, applies the override-
-// first rule, and returns the effective limits.
+// ResolveLimits reads the company row (plan + overrides), then resolves plan
+// defaults via the 5-minute in-memory cache. Previously this was a single
+// LEFT JOIN, but the plan half never changes within a session and the JSON
+// features blob was being unmarshaled on every single limit check — a pure
+// waste of CPU on the hot path (item create, QR scan gating, etc.).
 //
 // Call this from every service method that enforces a limit:
 //   - CreateLocation   → WithinLocationLimit
@@ -93,37 +173,54 @@ func (l CompanyLimits) HasFeature(key FeatureKey) bool {
 //   - RequireFeature   → HasFeature
 //
 // It takes db.DBTX so it works both inside a transaction (pass tx) and
-// standalone (pass s.db.DBTX()). The query is a single-row join with
-// primary-key index hits — ~100µs, not the bottleneck in any request.
+// standalone (pass s.db.DBTX()). The companies lookup is a single-row PK hit;
+// the plan side is served from memory after the first call.
 //
 // Callers already have the company row in most cases (e.g. Service.CreateLocation
 // fetches the company first). To avoid the extra query there, use
-// ResolveLimitsForCompany which takes the pre-fetched company. Both methods
-// return identical results.
+// ResolveLimitsForCompany which takes the pre-fetched company fields. Both
+// methods return identical results.
 func ResolveLimits(ctx context.Context, q db.DBTX, companyID int64) (*CompanyLimits, error) {
-	row := q.QueryRow(ctx, `
-		SELECT
-			c.plan,
-			c.max_users_override,
-			c.max_locations_override,
-			c.max_items_override,
-			p.name,
-			p.max_users,
-			p.max_locations,
-			p.max_items,
-			p.features
-		FROM companies c
-		LEFT JOIN plans p ON p.code = c.plan
-		WHERE c.id = $1
-	`, companyID)
+	var (
+		planCode          string
+		usersOverride     *int
+		locationsOverride *int
+		itemsOverride     *int
+	)
+	err := q.QueryRow(ctx, `
+		SELECT plan, max_users_override, max_locations_override, max_items_override
+		FROM companies
+		WHERE id = $1
+	`, companyID).Scan(&planCode, &usersOverride, &locationsOverride, &itemsOverride)
+	if err == pgx.ErrNoRows {
+		return nil, ErrCompanyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve limits: %w", err)
+	}
 
-	return scanLimits(row)
+	plan, err := getPlanCached(ctx, q, planCode)
+	if err != nil {
+		return nil, err
+	}
+
+	return &CompanyLimits{
+		Plan:                PlanCode(planCode),
+		PlanName:            plan.name,
+		MaxUsers:            firstNonNilInt(usersOverride, plan.maxUsers),
+		MaxLocations:        firstNonNilInt(locationsOverride, plan.maxLocs),
+		MaxItems:            firstNonNilInt(itemsOverride, plan.maxItems),
+		Features:            plan.features,
+		UsersIsOverride:     usersOverride != nil,
+		LocationsIsOverride: locationsOverride != nil,
+		ItemsIsOverride:     itemsOverride != nil,
+	}, nil
 }
 
 // ResolveLimitsForCompany is the same logic when the caller already has the
 // company's plan + override fields loaded (e.g. from a GetByID that returned
-// them). Saves one round-trip. The plan defaults are still fetched (1 row,
-// indexed by PK) because they aren't on the companies table.
+// them). Saves one round-trip. Plan defaults come from the 5-minute cache, so
+// in the steady state this is a pure in-memory operation — no DB hit at all.
 //
 // Use this when the calling service has already done:
 //
@@ -136,98 +233,21 @@ func ResolveLimitsForCompany(
 	planCode string,
 	usersOverride, locationsOverride, itemsOverride *int,
 ) (*CompanyLimits, error) {
-	row := q.QueryRow(ctx, `
-		SELECT name, max_users, max_locations, max_items, features
-		FROM plans
-		WHERE code = $1
-	`, planCode)
-
-	var (
-		planName     string
-		planMaxUsers int
-		planMaxLocs  int
-		planMaxItems int
-		planFeatures []byte
-	)
-	if err := row.Scan(&planName, &planMaxUsers, &planMaxLocs, &planMaxItems, &planFeatures); err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("%w: %q (referenced by company but not in catalog)",
-				ErrPlanNotFound, planCode)
-		}
-		return nil, fmt.Errorf("resolve plan defaults: %w", err)
-	}
-
-	lim := &CompanyLimits{
-		Plan:                PlanCode(planCode),
-		PlanName:            planName,
-		MaxUsers:            firstNonNilInt(usersOverride, planMaxUsers),
-		MaxLocations:        firstNonNilInt(locationsOverride, planMaxLocs),
-		MaxItems:            firstNonNilInt(itemsOverride, planMaxItems),
-		UsersIsOverride:     usersOverride != nil,
-		LocationsIsOverride: locationsOverride != nil,
-		ItemsIsOverride:     itemsOverride != nil,
-	}
-	if len(planFeatures) > 0 {
-		if err := json.Unmarshal(planFeatures, &lim.Features); err != nil {
-			return nil, fmt.Errorf("decode plan features: %w", err)
-		}
-	}
-	return lim, nil
-}
-
-// scanLimits parses the row from ResolveLimits's join.
-// Plan fields are nullable because LEFT JOIN — if plan row is missing,
-// we can return a precise error instead of "no rows".
-func scanLimits(row pgx.Row) (*CompanyLimits, error) {
-	var (
-		planCode          string
-		usersOverride     *int
-		locationsOverride *int
-		itemsOverride     *int
-		planName          *string
-		planMaxUsers      *int
-		planMaxLocations  *int
-		planMaxItems      *int
-		planFeatures      []byte
-	)
-
-	err := row.Scan(
-		&planCode,
-		&usersOverride, &locationsOverride, &itemsOverride,
-		&planName, &planMaxUsers, &planMaxLocations, &planMaxItems, &planFeatures,
-	)
-	if err == pgx.ErrNoRows {
-		return nil, ErrCompanyNotFound
-	}
+	plan, err := getPlanCached(ctx, q, planCode)
 	if err != nil {
-		return nil, fmt.Errorf("resolve limits: %w", err)
+		return nil, err
 	}
-
-	// LEFT JOIN returned NULL plan fields → the company's plan_code has no
-	// matching row in plans. This is a data-integrity failure (the FK
-	// should prevent it), but if it happens, fail loud rather than silently
-	// returning wrong limits.
-	if planName == nil || planMaxUsers == nil || planMaxLocations == nil || planMaxItems == nil {
-		return nil, fmt.Errorf("%w: %q (company %d references unknown plan — data integrity issue)",
-			ErrPlanNotFound, planCode, 0)
-	}
-
-	lim := &CompanyLimits{
+	return &CompanyLimits{
 		Plan:                PlanCode(planCode),
-		PlanName:            *planName,
-		MaxUsers:            firstNonNilInt(usersOverride, *planMaxUsers),
-		MaxLocations:        firstNonNilInt(locationsOverride, *planMaxLocations),
-		MaxItems:            firstNonNilInt(itemsOverride, *planMaxItems),
+		PlanName:            plan.name,
+		MaxUsers:            firstNonNilInt(usersOverride, plan.maxUsers),
+		MaxLocations:        firstNonNilInt(locationsOverride, plan.maxLocs),
+		MaxItems:            firstNonNilInt(itemsOverride, plan.maxItems),
+		Features:            plan.features,
 		UsersIsOverride:     usersOverride != nil,
 		LocationsIsOverride: locationsOverride != nil,
 		ItemsIsOverride:     itemsOverride != nil,
-	}
-	if len(planFeatures) > 0 {
-		if err := json.Unmarshal(planFeatures, &lim.Features); err != nil {
-			return nil, fmt.Errorf("decode plan features: %w", err)
-		}
-	}
-	return lim, nil
+	}, nil
 }
 
 // firstNonNilInt returns the pointed-to int, or the fallback if nil.

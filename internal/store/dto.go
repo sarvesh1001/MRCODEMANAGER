@@ -15,6 +15,9 @@ type CreateEmployeeRequest struct {
 }
 
 type UpdateEmployeeRequest struct {
+	Username          *string         `json:"username,omitempty"`
+	FullName          *string         `json:"full_name,omitempty"`
+	Phone             *string         `json:"phone,omitempty"`
 	RoleID            *uuid.UUID      `json:"role_id,omitempty"`
 	EmployeeCode      *string         `json:"employee_code,omitempty"`
 	IsActive          *bool           `json:"is_active,omitempty"`
@@ -22,7 +25,6 @@ type UpdateEmployeeRequest struct {
 	LocationScope     *string         `json:"location_access_scope,omitempty"`
 	LocationGrants    []LocationGrant `json:"location_grants,omitempty"`
 }
-
 type ResetEmployeePasswordRequest struct {
 	NewPassword        string `json:"new_password"`
 	MustChangePassword *bool  `json:"must_change_password,omitempty"`

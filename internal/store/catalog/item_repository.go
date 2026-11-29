@@ -24,6 +24,7 @@ const itemSelectCols = `
 	i.base_uom, i.issue_uom, i.conversion_factor,
 	i.grams_per_issue_unit, i.pieces_per_issue_unit,
 	i.reorder_point, i.min_level, i.max_level, i.safety_stock, i.lead_time_days,
+	i.approval_threshold_qty,
 	i.preferred_vendor_id, v.name, i.last_purchase_rate, i.moving_avg_rate,
 	i.shelf_life_days, i.default_qty, i.photo_url, i.notes,
 	i.is_active, i.created_at, i.updated_at
@@ -36,8 +37,7 @@ const itemFromJoin = `
 `
 
 func (r *ItemRepository) LockCompany(ctx context.Context, tx pgx.Tx, companyID int64) error {
-	var id int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM companies WHERE id = $1 FOR UPDATE`, companyID).Scan(&id); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, 1)`, companyID); err != nil {
 		return fmt.Errorf("lock company: %w", err)
 	}
 	return nil
@@ -73,6 +73,7 @@ func (r *ItemRepository) Create(ctx context.Context, q db.DBTX, companyID int64,
 			base_uom, issue_uom, conversion_factor,
 			grams_per_issue_unit, pieces_per_issue_unit,
 			reorder_point, min_level, max_level, safety_stock, lead_time_days,
+			approval_threshold_qty,
 			preferred_vendor_id, last_purchase_rate,
 			shelf_life_days, default_qty, photo_url, notes
 		) VALUES (
@@ -81,8 +82,9 @@ func (r *ItemRepository) Create(ctx context.Context, q db.DBTX, companyID int64,
 			$10,$11,$12,
 			$13,$14,
 			$15,$16,$17,$18,$19,
-			$20,$21,
-			$22,$23,$24,$25
+			$20,
+			$21,$22,
+			$23,$24,$25,$26
 		)
 		RETURNING id
 	`,
@@ -91,6 +93,7 @@ func (r *ItemRepository) Create(ctx context.Context, q db.DBTX, companyID int64,
 		req.BaseUOM, req.IssueUOM, conv,
 		req.GramsPerIssueUnit, req.PiecesPerIssueUnit,
 		reorder, req.MinLevel, req.MaxLevel, req.SafetyStock, req.LeadTimeDays,
+		req.ApprovalThresholdQty,
 		req.PreferredVendorID, req.LastPurchaseRate,
 		req.ShelfLifeDays, defQty, req.PhotoURL, req.Notes,
 	).Scan(&id)
@@ -200,31 +203,32 @@ func (r *ItemRepository) List(ctx context.Context, q db.DBTX, companyID int64, f
 func (r *ItemRepository) Update(ctx context.Context, q db.DBTX, companyID int64, id uuid.UUID, req UpdateItemRequest) (*Item, error) {
 	tag, err := q.Exec(ctx, `
 		UPDATE items SET
-			sku                   = COALESCE($3, sku),
-			name                  = COALESCE($4, name),
-			short_name            = COALESCE($5, short_name),
-			category_id           = COALESCE($6, category_id),
-			item_class            = COALESCE($7, item_class),
-			default_issue_mode    = COALESCE($8, default_issue_mode),
-			item_type             = COALESCE($9, item_type),
-			base_uom              = COALESCE($10, base_uom),
-			issue_uom             = COALESCE($11, issue_uom),
-			conversion_factor     = COALESCE($12, conversion_factor),
-			grams_per_issue_unit  = COALESCE($13, grams_per_issue_unit),
-			pieces_per_issue_unit = COALESCE($14, pieces_per_issue_unit),
-			reorder_point         = COALESCE($15, reorder_point),
-			min_level             = COALESCE($16, min_level),
-			max_level             = COALESCE($17, max_level),
-			safety_stock          = COALESCE($18, safety_stock),
-			lead_time_days        = COALESCE($19, lead_time_days),
-			preferred_vendor_id   = COALESCE($20, preferred_vendor_id),
-			last_purchase_rate    = COALESCE($21, last_purchase_rate),
-			shelf_life_days       = COALESCE($22, shelf_life_days),
-			default_qty           = COALESCE($23, default_qty),
-			photo_url             = COALESCE($24, photo_url),
-			notes                 = COALESCE($25, notes),
-			is_active             = COALESCE($26, is_active),
-			updated_at            = now()
+			sku                    = COALESCE($3, sku),
+			name                   = COALESCE($4, name),
+			short_name             = COALESCE($5, short_name),
+			category_id            = COALESCE($6, category_id),
+			item_class             = COALESCE($7, item_class),
+			default_issue_mode     = COALESCE($8, default_issue_mode),
+			item_type              = COALESCE($9, item_type),
+			base_uom               = COALESCE($10, base_uom),
+			issue_uom              = COALESCE($11, issue_uom),
+			conversion_factor      = COALESCE($12, conversion_factor),
+			grams_per_issue_unit   = COALESCE($13, grams_per_issue_unit),
+			pieces_per_issue_unit  = COALESCE($14, pieces_per_issue_unit),
+			reorder_point          = COALESCE($15, reorder_point),
+			min_level              = COALESCE($16, min_level),
+			max_level              = COALESCE($17, max_level),
+			safety_stock           = COALESCE($18, safety_stock),
+			lead_time_days         = COALESCE($19, lead_time_days),
+			preferred_vendor_id    = COALESCE($20, preferred_vendor_id),
+			last_purchase_rate     = COALESCE($21, last_purchase_rate),
+			shelf_life_days        = COALESCE($22, shelf_life_days),
+			default_qty            = COALESCE($23, default_qty),
+			photo_url              = COALESCE($24, photo_url),
+			notes                  = COALESCE($25, notes),
+			is_active              = COALESCE($26, is_active),
+			approval_threshold_qty = CASE WHEN $27 THEN NULL ELSE COALESCE($28, approval_threshold_qty) END,
+			updated_at             = now()
 		WHERE company_id = $1 AND id = $2
 	`,
 		companyID, id,
@@ -235,6 +239,7 @@ func (r *ItemRepository) Update(ctx context.Context, q db.DBTX, companyID int64,
 		req.ReorderPoint, req.MinLevel, req.MaxLevel, req.SafetyStock, req.LeadTimeDays,
 		req.PreferredVendorID, req.LastPurchaseRate,
 		req.ShelfLifeDays, req.DefaultQty, req.PhotoURL, req.Notes, req.IsActive,
+		req.ClearApprovalThresholdQty, req.ApprovalThresholdQty,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -262,6 +267,13 @@ func (r *ItemRepository) UpsertItemVendor(ctx context.Context, tx pgx.Tx, compan
 		`, companyID, itemID, vendorID); err != nil {
 			return fmt.Errorf("sync preferred_vendor_id: %w", err)
 		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE items SET preferred_vendor_id = NULL, updated_at = now()
+			WHERE company_id = $1 AND id = $2 AND preferred_vendor_id = $3
+		`, companyID, itemID, vendorID); err != nil {
+			return fmt.Errorf("unsync preferred_vendor_id: %w", err)
+		}
 	}
 
 	_, err := tx.Exec(ctx, `
@@ -278,13 +290,29 @@ func (r *ItemRepository) UpsertItemVendor(ctx context.Context, tx pgx.Tx, compan
 	return nil
 }
 
+func (r *ItemRepository) DeleteItemVendor(ctx context.Context, tx pgx.Tx, companyID int64, itemID, vendorID uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM item_vendors WHERE item_id = $1 AND vendor_id = $2
+	`, itemID, vendorID); err != nil {
+		return fmt.Errorf("delete item_vendor: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE items SET preferred_vendor_id = NULL, updated_at = now()
+		WHERE company_id = $1 AND id = $2 AND preferred_vendor_id = $3
+	`, companyID, itemID, vendorID); err != nil {
+		return fmt.Errorf("clear preferred_vendor_id: %w", err)
+	}
+	return nil
+}
+
 func (r *ItemRepository) ListItemVendors(ctx context.Context, q db.DBTX, itemID uuid.UUID) ([]*ItemVendor, error) {
 	rows, err := q.Query(ctx, `
-		SELECT iv.item_id, iv.vendor_id, v.name, iv.last_rate, iv.last_purchase_at,
+		SELECT iv.item_id, i.name, i.base_uom, iv.vendor_id, v.name, iv.last_rate, iv.last_purchase_at,
 		       iv.lead_time_days, iv.is_preferred
 		FROM item_vendors iv
+		JOIN items i ON i.id = iv.item_id
 		JOIN vendors v ON v.id = iv.vendor_id
-		WHERE iv.item_id = $1
+		WHERE iv.item_id = $1 AND v.is_active = true
 		ORDER BY iv.is_preferred DESC, v.name ASC
 	`, itemID)
 	if err != nil {
@@ -296,7 +324,7 @@ func (r *ItemRepository) ListItemVendors(ctx context.Context, q db.DBTX, itemID 
 	for rows.Next() {
 		var iv ItemVendor
 		if err := rows.Scan(
-			&iv.ItemID, &iv.VendorID, &iv.VendorName, &iv.LastRate,
+			&iv.ItemID, &iv.ItemName, &iv.BaseUOM, &iv.VendorID, &iv.VendorName, &iv.LastRate,
 			&iv.LastPurchaseAt, &iv.LeadTimeDays, &iv.IsPreferred,
 		); err != nil {
 			return nil, fmt.Errorf("scan item vendor: %w", err)
@@ -315,6 +343,7 @@ func scanItem(row interface{ Scan(...any) error }) (*Item, error) {
 		&it.BaseUOM, &it.IssueUOM, &it.ConversionFactor,
 		&it.GramsPerIssueUnit, &it.PiecesPerIssueUnit,
 		&it.ReorderPoint, &it.MinLevel, &it.MaxLevel, &it.SafetyStock, &it.LeadTimeDays,
+		&it.ApprovalThresholdQty,
 		&it.PreferredVendorID, &it.PreferredVendorName, &it.LastPurchaseRate, &it.MovingAvgRate,
 		&it.ShelfLifeDays, &it.DefaultQty, &it.PhotoURL, &it.Notes,
 		&it.IsActive, &it.CreatedAt, &it.UpdatedAt,

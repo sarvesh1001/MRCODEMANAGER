@@ -503,6 +503,7 @@ func (r *Repository) ListLowStock(ctx context.Context, q db.DBTX, companyID int6
 		"i.is_active = true",
 		"cl.company_id = $1",
 		"cl.active = true",
+		"(rr.id IS NOT NULL OR sb.item_id IS NOT NULL OR cl.is_default = true)",
 		"COALESCE(rr.reorder_point, i.reorder_point) > 0",
 		"COALESCE(sb.qty_on_hand, 0) <= COALESCE(rr.reorder_point, i.reorder_point)",
 	}
@@ -548,7 +549,7 @@ func (r *Repository) ListLowStock(ctx context.Context, q db.DBTX, companyID int6
 	return out, rows.Err()
 }
 
-func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID int64, f ListTransactionsFilter) ([]*StockTransaction, int64, error) {
+func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID int64, f ListTransactionsFilter) ([]*StockTransaction, int64, bool, error) {
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
@@ -577,8 +578,16 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 		idx++
 	}
 	if f.BatchNo != "" {
-		where = append(where, fmt.Sprintf("st.batch_no = $%d", idx))
-		args = append(args, f.BatchNo)
+		where = append(where, fmt.Sprintf("COALESCE(st.batch_no,'') ILIKE $%d", idx))
+		args = append(args, "%"+f.BatchNo+"%")
+		idx++
+	}
+	if f.Search != "" {
+		where = append(where, fmt.Sprintf(
+			"(i.name ILIKE $%d OR i.qr_token ILIKE $%d OR COALESCE(i.sku,'') ILIKE $%d OR COALESCE(st.batch_no,'') ILIKE $%d OR COALESCE(st.issued_to_name,'') ILIKE $%d OR COALESCE(st.reference_no,'') ILIKE $%d OR cl.name ILIKE $%d)",
+			idx, idx, idx, idx, idx, idx, idx,
+		))
+		args = append(args, "%"+f.Search+"%")
 		idx++
 	}
 	if f.From != nil {
@@ -605,13 +614,65 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 			idx++
 		}
 	}
+
+	fromJoin := `
+		FROM stock_transactions st
+		JOIN company_locations cl ON cl.id = st.godown_id
+		JOIN items i ON i.id = st.item_id
+	`
+
+	// Keyset cursor mode: O(1) pagination with zero COUNT(*) and zero OFFSET.
+	if f.CursorTS != nil && f.CursorID != nil {
+		where = append(where, fmt.Sprintf("(st.server_timestamp, st.id) < ($%d, $%d)", idx, idx+1))
+		args = append(args, f.CursorTS.UTC(), *f.CursorID)
+		idx += 2
+
+		listSQL := fmt.Sprintf(`
+			SELECT st.id, st.company_id, st.godown_id, cl.name, st.item_id, i.name,
+			       st.txn_type, st.direction, st.quantity, st.uom, st.rate, st.value,
+			       st.issued_to_type, st.issued_to_id, st.issued_to_name,
+			       st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
+			       st.device_timestamp, st.server_timestamp, st.user_id, st.device_id,
+			       st.reversal_of, st.sync_status, st.created_at
+			%s
+			WHERE %s
+			ORDER BY st.server_timestamp DESC, st.id DESC
+			LIMIT $%d
+		`, fromJoin, strings.Join(where, " AND "), idx)
+		args = append(args, f.Limit+1)
+
+		rows, err := q.Query(ctx, listSQL, args...)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("list stock_transactions cursor: %w", err)
+		}
+		defer rows.Close()
+
+		out := make([]*StockTransaction, 0, f.Limit+1)
+		for rows.Next() {
+			t, err := scanTxn(rows)
+			if err != nil {
+				return nil, 0, false, err
+			}
+			out = append(out, t)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, 0, false, err
+		}
+		hasNext := len(out) > f.Limit
+		if hasNext {
+			out = out[:f.Limit]
+		}
+		return out, 0, hasNext, nil
+	}
+
+	// Legacy offset mode
 	whereSQL := strings.Join(where, " AND ")
 	var total int64
-	if err := q.QueryRow(ctx, `SELECT count(*) FROM stock_transactions st WHERE `+whereSQL, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("count stock_transactions: %w", err)
+	if err := q.QueryRow(ctx, `SELECT count(*) `+fromJoin+` WHERE `+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, false, fmt.Errorf("count stock_transactions: %w", err)
 	}
 	if total == 0 {
-		return []*StockTransaction{}, 0, nil
+		return []*StockTransaction{}, 0, false, nil
 	}
 	listSQL := fmt.Sprintf(`
 		SELECT st.id, st.company_id, st.godown_id, cl.name, st.item_id, i.name,
@@ -620,28 +681,30 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 		       st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
 		       st.device_timestamp, st.server_timestamp, st.user_id, st.device_id,
 		       st.reversal_of, st.sync_status, st.created_at
-		FROM stock_transactions st
-		JOIN company_locations cl ON cl.id = st.godown_id
-		JOIN items i ON i.id = st.item_id
+		%s
 		WHERE %s
-		ORDER BY st.server_timestamp DESC, st.created_at DESC
+		ORDER BY st.server_timestamp DESC, st.id DESC
 		LIMIT $%d OFFSET $%d
-	`, whereSQL, idx, idx+1)
+	`, fromJoin, whereSQL, idx, idx+1)
 	args = append(args, f.Limit, f.Offset)
 	rows, err := q.Query(ctx, listSQL, args...)
 	if err != nil {
-		return nil, 0, fmt.Errorf("list stock_transactions: %w", err)
+		return nil, 0, false, fmt.Errorf("list stock_transactions: %w", err)
 	}
 	defer rows.Close()
 	out := make([]*StockTransaction, 0, f.Limit)
 	for rows.Next() {
 		t, err := scanTxn(rows)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		out = append(out, t)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	hasNext := int64(f.Offset+len(out)) < total
+	return out, total, hasNext, nil
 }
 
 func scanTxn(row interface{ Scan(...any) error }) (*StockTransaction, error) {
@@ -661,4 +724,49 @@ func scanTxn(row interface{ Scan(...any) error }) (*StockTransaction, error) {
 		return nil, fmt.Errorf("scan stock_transaction: %w", err)
 	}
 	return &t, nil
+}
+
+func (r *Repository) GetNetIssuedQty(
+	ctx context.Context,
+	q db.DBTX,
+	companyID, godownID int64,
+	itemID uuid.UUID,
+	issuedToType *string,
+	issuedToID *uuid.UUID,
+	batchNo *string,
+) (float64, error) {
+	where := []string{
+		"st.company_id = $1",
+		"st.godown_id = $2",
+		"st.item_id = $3",
+		"st.txn_type IN ('issue', 'return')",
+		"NOT EXISTS (SELECT 1 FROM stock_transactions rev WHERE rev.company_id = st.company_id AND rev.reversal_of = st.id)",
+	}
+	args := []any{companyID, godownID, itemID}
+	idx := 4
+
+	if issuedToType != nil && issuedToID != nil {
+		where = append(where, fmt.Sprintf("st.issued_to_type = $%d AND st.issued_to_id = $%d", idx, idx+1))
+		args = append(args, *issuedToType, *issuedToID)
+		idx += 2
+	}
+	if batchNo != nil && *batchNo != "" {
+		where = append(where, fmt.Sprintf("st.batch_no = $%d", idx))
+		args = append(args, *batchNo)
+		idx++
+	}
+
+	var net float64
+	err := q.QueryRow(ctx, `
+		SELECT COALESCE(SUM(
+			CASE WHEN st.txn_type = 'issue' THEN st.quantity
+			     WHEN st.txn_type = 'return' THEN -st.quantity
+			     ELSE 0 END
+		), 0)
+		FROM stock_transactions st
+		WHERE `+strings.Join(where, " AND "), args...).Scan(&net)
+	if err != nil {
+		return 0, fmt.Errorf("get net issued qty: %w", err)
+	}
+	return net, nil
 }

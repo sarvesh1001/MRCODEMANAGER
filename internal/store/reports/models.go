@@ -403,13 +403,6 @@ type BatchTrailRow struct {
 	ServerTimestamp time.Time `json:"server_timestamp"`
 }
 
-type BatchTraceReport struct {
-	Range   DateRange         `json:"range"`
-	BatchNo string            `json:"batch_no,omitempty"`
-	Pricing PricingHonesty    `json:"pricing_honesty"`
-	Summary []BatchSummaryRow `json:"summary"`
-	Trail   []BatchTrailRow   `json:"trail"`
-}
 
 // ── Missing-Price Honesty Audit ──────────────────────────────────────────────
 
@@ -429,4 +422,30 @@ type MissingPriceReport struct {
 	TotalUnpricedStock   float64           `json:"total_unpriced_stock_qty"`
 	TotalUnpricedConsume float64           `json:"total_unpriced_consumed_30d"`
 	Items                []MissingPriceRow `json:"items"`
+}
+type BatchOutputRow struct {
+	EntryID          uuid.UUID `json:"entry_id"`
+	BatchNo          string    `json:"batch_no"`
+	LineID           uuid.UUID `json:"line_id"`
+	LineName         string    `json:"line_name"`
+	EntryDate        string    `json:"entry_date"`
+	Shift            *string   `json:"shift,omitempty"`
+	StyleCode        *string   `json:"style_code,omitempty"`
+	QuantityProduced int       `json:"quantity_produced"`
+	QuantityRejected int       `json:"quantity_rejected"`
+}
+
+type BatchTraceReport struct {
+	Range             DateRange         `json:"range"`
+	BatchNo           string            `json:"batch_no,omitempty"`
+	TotalMaterialCost float64           `json:"total_material_cost"`
+	TotalProduced     int64             `json:"total_produced"`
+	TotalRejected     int64             `json:"total_rejected"`
+	GoodUnits         int64             `json:"good_units"`
+	CostPerUnit       *float64          `json:"cost_per_unit,omitempty"`
+	CostPerGoodUnit   *float64          `json:"cost_per_good_unit,omitempty"`
+	Pricing           PricingHonesty    `json:"pricing_honesty"`
+	Summary           []BatchSummaryRow `json:"summary"`
+	Output            []BatchOutputRow  `json:"output"`
+	Trail             []BatchTrailRow   `json:"trail"`
 }

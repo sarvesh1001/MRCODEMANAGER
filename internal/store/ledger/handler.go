@@ -3,7 +3,10 @@ package ledger
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
 	"github.com/bhavikachhabra/mr-store-manager/internal/handler"
@@ -205,6 +208,12 @@ func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	limit := h.QueryInt(r, "limit", 50)
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	offset := h.QueryInt(r, "offset", 0)
 	if offset < 0 {
 		offset = 0
@@ -228,27 +237,61 @@ func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
 		toPtr = &t
 	}
 
+	var cursorTS *time.Time
+	var cursorID *uuid.UUID
+	if rawCur := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCur != "" {
+		parts := strings.SplitN(rawCur, "|", 2)
+		if len(parts) != 2 {
+			h.FailMsg(w, http.StatusBadRequest, "INVALID_CURSOR", "invalid cursor")
+			return
+		}
+		ts, err := time.Parse(time.RFC3339Nano, parts[0])
+		uid, uErr := uuid.Parse(parts[1])
+		if err != nil || uErr != nil {
+			h.FailMsg(w, http.StatusBadRequest, "INVALID_CURSOR", "invalid cursor")
+			return
+		}
+		cursorTS = &ts
+		cursorID = &uid
+	}
+
 	f := ListTransactionsFilter{
 		GodownID: godownPtr,
 		ItemID:   h.QueryUUIDPtr(r, "item_id"),
 		TxnType:  h.QueryString(r, "txn_type", ""),
 		BatchNo:  h.QueryString(r, "batch_no", ""),
+		Search:   h.QueryString(r, "q", ""),
 		From:     fromPtr,
 		To:       toPtr,
+		CursorTS: cursorTS,
+		CursorID: cursorID,
 		Limit:    limit,
 		Offset:   offset,
 	}
-	items, total, err := h.svc.ListTransactions(r.Context(), actor, f)
+	items, total, hasNext, err := h.svc.ListTransactions(r.Context(), actor, f)
 	if err != nil {
 		h.Fail(w, err)
 		return
 	}
+
+	nextCursor := ""
+	if hasNext && len(items) > 0 {
+		last := items[len(items)-1]
+		nextCursor = last.ServerTimestamp.UTC().Format(time.RFC3339Nano) + "|" + last.ID.String()
+	}
+
+	hasPrev := offset > 0
+	if cursorTS != nil {
+		hasPrev = true
+	}
+
 	h.Success(w, ListTransactionsResponse{
 		Items:       items,
 		Total:       total,
 		Limit:       limit,
 		Offset:      offset,
-		HasNext:     int64(offset+limit) < total,
-		HasPrevious: offset > 0,
+		HasNext:     hasNext,
+		HasPrevious: hasPrev,
+		NextCursor:  nextCursor,
 	})
 }

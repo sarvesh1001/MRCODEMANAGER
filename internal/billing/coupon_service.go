@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 	"github.com/bhavikachhabra/mr-store-manager/internal/audit"
@@ -22,12 +21,23 @@ import (
 
 type CouponService struct {
 	db    *db.Client
+	repo  *CouponRepository
 	audit *audit.Service
 	log   *slog.Logger
 }
 
-func NewCouponService(db *db.Client, auditSvc *audit.Service, log *slog.Logger) *CouponService {
-	return &CouponService{db: db, audit: auditSvc, log: log}
+func NewCouponService(
+	client *db.Client,
+	repo *CouponRepository,
+	auditSvc *audit.Service,
+	log *slog.Logger,
+) *CouponService {
+	return &CouponService{
+		db:    client,
+		repo:  repo,
+		audit: auditSvc,
+		log:   log,
+	}
 }
 
 type CreateCouponParams struct {
@@ -43,85 +53,94 @@ type CreateCouponParams struct {
 	DurationMonths      *int
 }
 
-const couponSelectCols = `
-	coupon_id, code, description, discount_type, discount_value,
-	max_redemptions, current_redemptions, valid_from, valid_until,
-	applicable_plan_codes, min_billing_cycle, duration_months,
-	is_active, created_at, updated_at
-`
-
 func NormalizeCouponCode(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
 }
 
-func (s *CouponService) Create(ctx context.Context, p CreateCouponParams, actor auth.Actor, ip, ua string) (*Coupon, error) {
+func (s *CouponService) Create(
+	ctx context.Context,
+	p CreateCouponParams,
+	actor auth.Actor,
+	ip, ua string,
+) (*Coupon, error) {
+	// Normalize and validate coupon code.
 	code := NormalizeCouponCode(p.Code)
+
 	if len(code) < 3 || len(code) > 50 {
-		return nil, apperr.Validation("INVALID_COUPON_CODE", "coupon code must be 3-50 characters")
+		return nil, apperr.Validation(
+			"INVALID_COUPON_CODE",
+			"coupon code must be 3-50 characters",
+		)
 	}
+
 	if !p.DiscountType.Valid() {
-		return nil, apperr.Validation("INVALID_DISCOUNT_TYPE", "discount_type must be percent or fixed_amount")
+		return nil, apperr.Validation(
+			"INVALID_DISCOUNT_TYPE",
+			"discount_type must be percent or fixed_amount",
+		)
 	}
+
 	if p.DiscountValue <= 0 {
-		return nil, apperr.Validation("INVALID_DISCOUNT_VALUE", "discount_value must be > 0")
+		return nil, apperr.Validation(
+			"INVALID_DISCOUNT_VALUE",
+			"discount_value must be > 0",
+		)
 	}
+
 	if p.DiscountType == DiscountPercent && p.DiscountValue > 100 {
-		return nil, apperr.Validation("INVALID_DISCOUNT_VALUE", "percent discount cannot exceed 100")
+		return nil, apperr.Validation(
+			"INVALID_DISCOUNT_VALUE",
+			"percent discount cannot exceed 100",
+		)
 	}
+
 	if p.MaxRedemptions != nil && *p.MaxRedemptions < 1 {
-		return nil, apperr.Validation("INVALID_MAX_REDEMPTIONS", "max_redemptions must be >= 1")
+		return nil, apperr.Validation(
+			"INVALID_MAX_REDEMPTIONS",
+			"max_redemptions must be >= 1",
+		)
 	}
+
 	if p.MinBillingCycle != nil && !p.MinBillingCycle.Valid() {
-		return nil, apperr.Validation("INVALID_BILLING_CYCLE", "min_billing_cycle must be monthly or yearly")
+		return nil, apperr.Validation(
+			"INVALID_BILLING_CYCLE",
+			"min_billing_cycle must be monthly or yearly",
+		)
 	}
+
 	for _, pc := range p.ApplicablePlanCodes {
 		if !PlanCode(pc).Valid() {
-			return nil, apperr.Validation("INVALID_PLAN_CODE", fmt.Sprintf("invalid plan code %q", pc))
+			return nil, apperr.Validation(
+				"INVALID_PLAN_CODE",
+				fmt.Sprintf("invalid plan code %q", pc),
+			)
 		}
 	}
 
+	// Default valid_from to the current UTC time.
 	validFrom := time.Now().UTC()
 	if p.ValidFrom != nil {
 		validFrom = p.ValidFrom.UTC()
 	}
+
 	if p.ValidUntil != nil && !p.ValidUntil.After(validFrom) {
-		return nil, apperr.Validation("INVALID_VALID_UNTIL", "valid_until must be after valid_from")
+		return nil, apperr.Validation(
+			"INVALID_VALID_UNTIL",
+			"valid_until must be after valid_from",
+		)
 	}
 
-	var minCycleStr *string
-	if p.MinBillingCycle != nil {
-		str := string(*p.MinBillingCycle)
-		minCycleStr = &str
-	}
+	// The repository receives the normalized code and valid_from.
+	p.Code = code
+	p.ValidFrom = &validFrom
 
 	var result *Coupon
-	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
-		var couponID uuid.UUID
-		err := tx.QueryRow(ctx, `
-			INSERT INTO coupons (
-				code, description, discount_type, discount_value,
-				max_redemptions, valid_from, valid_until,
-				applicable_plan_codes, min_billing_cycle, duration_months
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-			RETURNING coupon_id
-		`,
-			code, p.Description, string(p.DiscountType), p.DiscountValue,
-			p.MaxRedemptions, validFrom, p.ValidUntil,
-			p.ApplicablePlanCodes, minCycleStr, p.DurationMonths,
-		).Scan(&couponID)
-		if err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				return ErrCouponDuplicateCode
-			}
-			return fmt.Errorf("insert coupon: %w", err)
-		}
 
-		c, err := s.getByID(ctx, tx, couponID)
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		c, err := s.repo.Create(ctx, tx, p)
 		if err != nil {
 			return err
 		}
-		result = c
 
 		if err := s.audit.Log(ctx, tx, audit.Entry{
 			Action:     "coupon.create",
@@ -134,37 +153,37 @@ func (s *CouponService) Create(ctx context.Context, p CreateCouponParams, actor 
 		}); err != nil {
 			return err
 		}
+
+		result = c
 		return nil
 	})
-	return result, err
-}
 
-func (s *CouponService) List(ctx context.Context, activeOnly bool) ([]*Coupon, error) {
-	sql := `SELECT ` + couponSelectCols + ` FROM coupons`
-	if activeOnly {
-		sql += ` WHERE is_active = true`
-	}
-	sql += ` ORDER BY created_at DESC`
-
-	rows, err := s.db.DBTX().Query(ctx, sql)
 	if err != nil {
-		return nil, fmt.Errorf("list coupons: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
 
-	out := []*Coupon{}
-	for rows.Next() {
-		c, err := scanCoupon(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return result, nil
 }
 
-func (s *CouponService) GetByCode(ctx context.Context, code string) (*Coupon, error) {
-	return s.getByCode(ctx, s.db.DBTX(), NormalizeCouponCode(code), false)
+func (s *CouponService) List(
+	ctx context.Context,
+	status string,
+) ([]*Coupon, error) {
+	if status == "" {
+		status = "all"
+	}
+
+	return s.repo.List(ctx, s.db.DBTX(), status)
+}
+func (s *CouponService) GetByCode(
+	ctx context.Context,
+	code string,
+) (*Coupon, error) {
+	return s.repo.GetByCode(
+		ctx,
+		s.db.DBTX(),
+		NormalizeCouponCode(code),
+	)
 }
 
 type CouponPreview struct {
@@ -182,14 +201,29 @@ func (s *CouponService) Preview(
 	cycle BillingCycle,
 	baseAmount float64,
 ) (*CouponPreview, error) {
-	c, err := s.getByCode(ctx, s.db.DBTX(), NormalizeCouponCode(code), false)
+	c, err := s.repo.GetByCode(
+		ctx,
+		s.db.DBTX(),
+		NormalizeCouponCode(code),
+	)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateCouponEligibility(ctx, s.db.DBTX(), c, companyID, planCode, cycle); err != nil {
+
+	if err := validateCouponEligibility(
+		ctx,
+		s.repo,
+		s.db.DBTX(),
+		c,
+		companyID,
+		planCode,
+		cycle,
+	); err != nil {
 		return nil, err
 	}
+
 	discount, finalAmt := computeDiscount(c, baseAmount)
+
 	return &CouponPreview{
 		Coupon:         c,
 		BaseAmount:     baseAmount,
@@ -198,9 +232,11 @@ func (s *CouponService) Preview(
 	}, nil
 }
 
-// EvaluateInTx locks the coupon row FOR UPDATE, validates eligibility for the
-// company/plan/cycle, and computes the discount amount without recording the
-// redemption yet (call RecordRedemptionInTx once the invoice row exists).
+// EvaluateInTx locks the coupon row FOR UPDATE, validates eligibility,
+// and computes the discount without recording the redemption.
+//
+// Call RecordRedemptionInTx after the invoice has been created,
+// using the same transaction.
 func (s *CouponService) EvaluateInTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -210,14 +246,29 @@ func (s *CouponService) EvaluateInTx(
 	cycle BillingCycle,
 	baseAmount float64,
 ) (*Coupon, float64, error) {
-	c, err := s.getByCode(ctx, tx, NormalizeCouponCode(code), true)
+	c, err := s.repo.GetByCodeForUpdate(
+		ctx,
+		tx,
+		NormalizeCouponCode(code),
+	)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := validateCouponEligibility(ctx, tx, c, companyID, planCode, cycle); err != nil {
+
+	if err := validateCouponEligibility(
+		ctx,
+		s.repo,
+		tx,
+		c,
+		companyID,
+		planCode,
+		cycle,
+	); err != nil {
 		return nil, 0, err
 	}
+
 	discount, _ := computeDiscount(c, baseAmount)
+
 	return c, discount, nil
 }
 
@@ -229,62 +280,31 @@ func (s *CouponService) RecordRedemptionInTx(
 	subscriptionID, invoiceID *uuid.UUID,
 	discountApplied float64,
 ) (*CouponRedemption, error) {
-	var redemptionID uuid.UUID
-	var redeemedAt time.Time
-	err := tx.QueryRow(ctx, `
-		INSERT INTO coupon_redemptions (
-			coupon_id, company_id, subscription_id, invoice_id, discount_applied
-		) VALUES ($1,$2,$3,$4,$5)
-		RETURNING redemption_id, redeemed_at
-	`, couponID, companyID, subscriptionID, invoiceID, discountApplied).Scan(&redemptionID, &redeemedAt)
+	redemption, err := s.repo.CreateRedemption(
+		ctx,
+		tx,
+		CreateCouponRedemptionParams{
+			CouponID:        couponID,
+			CompanyID:       companyID,
+			SubscriptionID:  subscriptionID,
+			InvoiceID:       invoiceID,
+			DiscountApplied: discountApplied,
+		},
+	)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return nil, ErrCouponAlreadyRedeemed
-		}
-		return nil, fmt.Errorf("insert coupon redemption: %w", err)
+		return nil, err
 	}
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE coupons
-		SET current_redemptions = current_redemptions + 1, updated_at = now()
-		WHERE coupon_id = $1
-		  AND is_active = true
-		  AND (max_redemptions IS NULL OR current_redemptions < max_redemptions)
-	`, couponID)
-	if err != nil {
-		return nil, fmt.Errorf("increment coupon redemption: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrCouponExhausted
+	if err := s.repo.IncrementRedemptions(ctx, tx, couponID); err != nil {
+		return nil, err
 	}
 
-	return &CouponRedemption{
-		RedemptionID:    redemptionID,
-		CouponID:        couponID,
-		CompanyID:       companyID,
-		SubscriptionID:  subscriptionID,
-		InvoiceID:       invoiceID,
-		DiscountApplied: discountApplied,
-		RedeemedAt:      redeemedAt,
-	}, nil
-}
-
-func (s *CouponService) getByID(ctx context.Context, q db.DBTX, couponID uuid.UUID) (*Coupon, error) {
-	row := q.QueryRow(ctx, `SELECT `+couponSelectCols+` FROM coupons WHERE coupon_id = $1`, couponID)
-	return scanCoupon(row)
-}
-
-func (s *CouponService) getByCode(ctx context.Context, q db.DBTX, code string, forUpdate bool) (*Coupon, error) {
-	sql := `SELECT ` + couponSelectCols + ` FROM coupons WHERE code = $1`
-	if forUpdate {
-		sql += ` FOR UPDATE`
-	}
-	return scanCoupon(q.QueryRow(ctx, sql, code))
+	return redemption, nil
 }
 
 func validateCouponEligibility(
 	ctx context.Context,
+	repo *CouponRepository,
 	q db.DBTX,
 	c *Coupon,
 	companyID int64,
@@ -292,69 +312,107 @@ func validateCouponEligibility(
 	cycle BillingCycle,
 ) error {
 	now := time.Now().UTC()
-	if !c.IsActive || now.Before(c.ValidFrom) || (c.ValidUntil != nil && now.After(*c.ValidUntil)) {
+
+	if !c.IsActive ||
+		now.Before(c.ValidFrom) ||
+		(c.ValidUntil != nil && now.After(*c.ValidUntil)) {
 		return ErrCouponExpired
 	}
-	if c.MaxRedemptions != nil && c.CurrentRedemptions >= *c.MaxRedemptions {
+
+	if c.MaxRedemptions != nil &&
+		c.CurrentRedemptions >= *c.MaxRedemptions {
 		return ErrCouponExhausted
 	}
+
 	if planCode != "" && !c.AppliesToPlan(planCode) {
 		return ErrCouponNotForPlan
 	}
-	if c.MinBillingCycle != nil && *c.MinBillingCycle == CycleYearly && cycle == CycleMonthly {
+
+	if c.MinBillingCycle != nil &&
+		*c.MinBillingCycle == CycleYearly &&
+		cycle == CycleMonthly {
 		return ErrCouponMinCycleNotMet
 	}
 
-	var already bool
-	if err := q.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM coupon_redemptions WHERE coupon_id = $1 AND company_id = $2
-		)
-	`, c.CouponID, companyID).Scan(&already); err != nil {
-		return fmt.Errorf("check coupon redemption: %w", err)
+	already, err := repo.HasCompanyRedeemed(
+		ctx,
+		q,
+		c.CouponID,
+		companyID,
+	)
+	if err != nil {
+		return err
 	}
+
 	if already {
 		return ErrCouponAlreadyRedeemed
 	}
+
 	return nil
 }
 
-func computeDiscount(c *Coupon, baseAmount float64) (discount, final float64) {
+func computeDiscount(
+	c *Coupon,
+	baseAmount float64,
+) (discount, final float64) {
 	if baseAmount <= 0 {
 		return 0, 0
 	}
+
 	after := c.ApplyToPrice(baseAmount)
+
 	final = math.Round(after*100) / 100
 	discount = math.Round((baseAmount-final)*100) / 100
+
 	if discount < 0 {
 		discount = 0
 	}
+
 	return discount, final
 }
 
-func scanCoupon(row interface{ Scan(...any) error }) (*Coupon, error) {
+func scanCoupon(row interface {
+	Scan(...any) error
+}) (*Coupon, error) {
 	var (
 		c            Coupon
 		discountType string
 		minCycleStr  *string
 	)
+
 	err := row.Scan(
-		&c.CouponID, &c.Code, &c.Description, &discountType, &c.DiscountValue,
-		&c.MaxRedemptions, &c.CurrentRedemptions, &c.ValidFrom, &c.ValidUntil,
-		&c.ApplicablePlanCodes, &minCycleStr, &c.DurationMonths,
-		&c.IsActive, &c.CreatedAt, &c.UpdatedAt,
+		&c.CouponID,
+		&c.Code,
+		&c.Description,
+		&discountType,
+		&c.DiscountValue,
+		&c.MaxRedemptions,
+		&c.CurrentRedemptions,
+		&c.ValidFrom,
+		&c.ValidUntil,
+		&c.ApplicablePlanCodes,
+		&minCycleStr,
+		&c.DurationMonths,
+		&c.IsActive,
+		&c.CreatedAt,
+		&c.UpdatedAt,
 	)
+
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrCouponNotFound
 	}
+
 	if err != nil {
 		return nil, fmt.Errorf("scan coupon: %w", err)
 	}
+
 	c.DiscountType = DiscountType(discountType)
+
 	if minCycleStr != nil {
 		bc := BillingCycle(*minCycleStr)
 		c.MinBillingCycle = &bc
 	}
+
 	return &c, nil
 }
 
@@ -362,6 +420,77 @@ func auditJSONAny(v any) []byte {
 	if v == nil {
 		return nil
 	}
+
 	b, _ := json.Marshal(v)
 	return b
+}
+
+func (s *CouponService) SetActive(
+	ctx context.Context,
+	couponID uuid.UUID,
+	isActive bool,
+	actor auth.Actor,
+	ip, ua string,
+) (*Coupon, error) {
+	var result *Coupon
+
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		// Lock the coupon to prevent concurrent status changes.
+		c, err := s.repo.GetByIDForUpdate(ctx, tx, couponID)
+		if err != nil {
+			return err
+		}
+
+		// Idempotent: don't create duplicate audit entries.
+		if c.IsActive == isActive {
+			result = c
+			return nil
+		}
+
+		before := auditJSONAny(c)
+
+		if err := s.repo.SetActive(ctx, tx, couponID, isActive); err != nil {
+			return err
+		}
+
+		updated, err := s.repo.GetByID(ctx, tx, couponID)
+		if err != nil {
+			return err
+		}
+
+		action := "coupon.deactivate"
+		if isActive {
+			action = "coupon.activate"
+		}
+
+		if err := s.audit.Log(ctx, tx, audit.Entry{
+			Action:     action,
+			EntityType: "coupon",
+			EntityID:   updated.CouponID.String(),
+			Actor:      actor,
+			Before:     before,
+			After:      auditJSONAny(updated),
+			IPAddress:  ip,
+			UserAgent:  ua,
+		}); err != nil {
+			return err
+		}
+
+		result = updated
+		return nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+type CreateCouponRedemptionParams struct {
+	CouponID        uuid.UUID
+	CompanyID       int64
+	SubscriptionID  *uuid.UUID
+	InvoiceID       *uuid.UUID
+	DiscountApplied float64
 }

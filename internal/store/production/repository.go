@@ -58,12 +58,12 @@ func (r *Repository) GetByID(ctx context.Context, q db.DBTX, companyID int64, id
 func (r *Repository) Create(ctx context.Context, tx pgx.Tx, e OutputEntry, entryDate time.Time) (*OutputEntry, error) {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO output_entries (
-			id, company_id, line_id, entry_date, shift, style_code,
+			id, company_id, line_id, entry_date, shift, style_code, batch_no,
 			quantity_produced, quantity_rejected, notes,
 			entered_by, device_id, device_timestamp, uuid
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 	`,
-		e.ID, e.CompanyID, e.LineID, entryDate, e.Shift, e.StyleCode,
+		e.ID, e.CompanyID, e.LineID, entryDate, e.Shift, e.StyleCode, e.BatchNo,
 		e.QuantityProduced, e.QuantityRejected, e.Notes,
 		e.EnteredBy, e.DeviceID, e.DeviceTimestamp, e.UUID,
 	)
@@ -134,6 +134,11 @@ func (r *Repository) List(ctx context.Context, q db.DBTX, companyID int64, f Lis
 		args = append(args, strings.ToUpper(f.StyleCode))
 		idx++
 	}
+	if f.BatchNo != "" {
+		where = append(where, fmt.Sprintf("COALESCE(oe.batch_no, '') ILIKE $%d", idx))
+		args = append(args, "%"+strings.TrimSpace(f.BatchNo)+"%")
+		idx++
+	}
 
 	whereSQL := strings.Join(where, " AND ")
 	var total, totalProduced, totalRejected int64
@@ -175,7 +180,7 @@ func (r *Repository) List(ctx context.Context, q db.DBTX, companyID int64, f Lis
 
 const baseSelectSQL = `
 	SELECT oe.id, oe.company_id, oe.line_id, cc.name,
-	       to_char(oe.entry_date, 'YYYY-MM-DD'), oe.shift, oe.style_code,
+	       to_char(oe.entry_date, 'YYYY-MM-DD'), oe.shift, oe.style_code, oe.batch_no,
 	       oe.quantity_produced, oe.quantity_rejected, oe.notes,
 	       oe.entered_by, COALESCE(NULLIF(u.full_name, ''), u.username),
 	       oe.device_id, oe.device_timestamp, oe.server_timestamp, oe.uuid, oe.created_at
@@ -188,7 +193,7 @@ func scanOutput(row interface{ Scan(...any) error }) (*OutputEntry, error) {
 	var e OutputEntry
 	err := row.Scan(
 		&e.ID, &e.CompanyID, &e.LineID, &e.LineName,
-		&e.EntryDate, &e.Shift, &e.StyleCode,
+		&e.EntryDate, &e.Shift, &e.StyleCode, &e.BatchNo,
 		&e.QuantityProduced, &e.QuantityRejected, &e.Notes,
 		&e.EnteredBy, &e.EnteredByName,
 		&e.DeviceID, &e.DeviceTimestamp, &e.ServerTimestamp, &e.UUID, &e.CreatedAt,
@@ -200,4 +205,79 @@ func scanOutput(row interface{ Scan(...any) error }) (*OutputEntry, error) {
 		return nil, fmt.Errorf("scan output_entry: %w", err)
 	}
 	return &e, nil
+}
+
+func (r *Repository) ListRecentBatches(ctx context.Context, q db.DBTX, companyID int64, search string, limit int) ([]BatchChoice, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	args := []any{companyID, limit}
+	searchCond := ""
+	if s := strings.TrimSpace(search); s != "" {
+		args = append(args, "%"+s+"%")
+		searchCond = " AND batch_no ILIKE $3"
+	}
+
+	sql := fmt.Sprintf(`
+		WITH stx_b AS (
+			SELECT st.batch_no,
+			       MAX(st.server_timestamp) AS last_ts,
+			       COUNT(DISTINCT st.item_id)::int AS items_count,
+			       COALESCE(SUM(
+			           CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (
+			               SELECT 1 FROM stock_transactions r
+			               WHERE r.company_id = st.company_id AND r.reversal_of = st.id
+			           ) THEN (
+			               CASE WHEN st.txn_type = 'issue' THEN COALESCE(st.value, 0)
+			                    WHEN st.txn_type = 'return' THEN -COALESCE(st.value, 0)
+			                    ELSE 0 END
+			           ) ELSE 0 END
+			       ), 0)::float8 AS net_val
+			FROM stock_transactions st
+			WHERE st.company_id = $1
+			  AND st.batch_no IS NOT NULL
+			  AND st.server_timestamp >= now() - INTERVAL '90 days'
+			  %s
+			GROUP BY st.batch_no
+		),
+		oe_b AS (
+			SELECT oe.batch_no,
+			       MAX(oe.server_timestamp) AS last_ts,
+			       COALESCE(SUM(oe.quantity_produced), 0)::bigint AS produced
+			FROM output_entries oe
+			WHERE oe.company_id = $1
+			  AND oe.batch_no IS NOT NULL
+			  AND oe.entry_date >= (now() - INTERVAL '90 days')::date
+			  %s
+			GROUP BY oe.batch_no
+		)
+		SELECT COALESCE(s.batch_no, o.batch_no) AS batch_no,
+		       GREATEST(
+		           COALESCE(s.last_ts, '1970-01-01'::timestamptz),
+		           COALESCE(o.last_ts, '1970-01-01'::timestamptz)
+		       ) AS last_activity_at,
+		       COALESCE(s.items_count, 0) AS items_count,
+		       COALESCE(s.net_val, 0)::float8 AS total_issued_value,
+		       COALESCE(o.produced, 0)::bigint AS total_produced
+		FROM stx_b s
+		FULL OUTER JOIN oe_b o ON o.batch_no = s.batch_no
+		ORDER BY last_activity_at DESC, batch_no ASC
+		LIMIT $2
+	`, searchCond, searchCond)
+
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list recent batches: %w", err)
+	}
+	defer rows.Close()
+
+	out := []BatchChoice{}
+	for rows.Next() {
+		var b BatchChoice
+		if err := rows.Scan(&b.BatchNo, &b.LastActivityAt, &b.ItemsCount, &b.TotalIssuedValue, &b.TotalProduced); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }

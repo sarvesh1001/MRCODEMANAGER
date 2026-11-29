@@ -158,3 +158,19 @@ func (h *ItemHandler) UpsertItemVendor(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Success(w, map[string]any{"updated": true})
 }
+func (h *ItemHandler) DeleteItemVendor(w http.ResponseWriter, r *http.Request) {
+	itemID, ok := h.UUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	vendorID, ok := h.UUIDParam(w, r, "vendorID")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	if err := h.svc.DeleteItemVendor(r.Context(), itemID, vendorID, actor); err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, map[string]any{"deleted": true})
+}

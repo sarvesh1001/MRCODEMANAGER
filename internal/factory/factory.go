@@ -95,6 +95,7 @@ type Factory struct {
 	billingInvRepo     *billing.InvoiceRepository
 	billingPayRepo     *billing.PaymentRepository
 	billingCouponSvc   *billing.CouponService
+	billingCouponRepo  *billing.CouponRepository
 	billingPaySvc      *billing.PaymentService
 	razorpayWebhookSvc *billing.RazorpayWebhookService
 	billingPlanRepo    *billing.PlanRepository
@@ -478,9 +479,21 @@ func (f *Factory) BillingPaymentRepo() *billing.PaymentRepository {
 	return f.billingPayRepo
 }
 
+func (f *Factory) BillingCouponRepo() *billing.CouponRepository {
+	if f.billingCouponRepo == nil {
+		f.billingCouponRepo = billing.NewCouponRepository(f.db)
+	}
+	return f.billingCouponRepo
+}
+
 func (f *Factory) BillingCouponService() *billing.CouponService {
 	if f.billingCouponSvc == nil {
-		f.billingCouponSvc = billing.NewCouponService(f.db, f.AuditService(), f.log)
+		f.billingCouponSvc = billing.NewCouponService(
+			f.db,
+			f.BillingCouponRepo(),
+			f.AuditService(),
+			f.log,
+		)
 	}
 	return f.billingCouponSvc
 }
@@ -497,6 +510,7 @@ func (f *Factory) BillingPaymentService() *billing.PaymentService {
 			f.AuditService(),
 			f.log,
 		)
+		f.billingPaySvc.SetRazorpayKeys(f.cfg.Razorpay.KeyID, f.cfg.Razorpay.KeySecret)
 	}
 	return f.billingPaySvc
 }

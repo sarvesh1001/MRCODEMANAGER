@@ -52,6 +52,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		To:        toPtr,
 		Shift:     h.QueryString(r, "shift", ""),
 		StyleCode: h.QueryString(r, "style_code", ""),
+		BatchNo:   h.QueryString(r, "batch_no", ""),
 		Limit:     limit,
 		Offset:    offset,
 	})
@@ -117,4 +118,16 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Success(w, out)
+}
+
+func (h *Handler) ListBatches(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	limit := h.QueryInt(r, "limit", 50)
+	search := h.QueryString(r, "q", "")
+	batches, err := h.svc.ListRecentBatches(r.Context(), actor.CompanyID, search, limit)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, batches)
 }

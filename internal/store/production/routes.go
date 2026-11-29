@@ -7,6 +7,15 @@ import (
 )
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	// Shared lookup across output / issue / consumption modules
+	r.With(auth.RequireAnyPermission(
+		auth.PermStoreOutputView,
+		auth.PermStoreOutputCreate,
+		auth.PermStoreIssueCreate,
+		auth.PermStoreIssueViewAll,
+		auth.PermStoreConsumptionViewAll,
+	)).Get("/production/batches", h.ListBatches)
+
 	r.Route("/production/output", func(r chi.Router) {
 		r.With(auth.RequireAnyPermission(auth.PermStoreOutputView, auth.PermStoreOutputCreate)).
 			Get("/", h.List)

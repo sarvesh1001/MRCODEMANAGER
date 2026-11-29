@@ -73,6 +73,15 @@ func buildRouter(f *Factory) chi.Router {
 			f.PlatformDeviceHandler().RegisterRoutes(r)
 		})
 
+		// Self-serve Owner Billing lives outside RequireUsableSubscription so an
+		// expired or past-due company owner can still pay and reactivate.
+		r.Route("/store/billing", func(r chi.Router) {
+			r.Use(auth.RequireAuth(authn))
+			r.Use(auth.RequireCompanyUser)
+			r.Use(auth.RequireDeviceMatch)
+			f.BillingHandler().RegisterStoreRoutes(r)
+		})
+
 		r.Route("/store", func(r chi.Router) {
 			r.Use(auth.RequireAuth(authn))
 			r.Use(auth.RequireCompanyUser)

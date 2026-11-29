@@ -12,6 +12,7 @@ type CreateOutputRequest struct {
 	EntryDate        string     `json:"entry_date,omitempty"` // YYYY-MM-DD; defaults to company local today
 	Shift            *string    `json:"shift,omitempty"`
 	StyleCode        *string    `json:"style_code,omitempty"`
+	BatchNo          *string    `json:"batch_no,omitempty"`
 	QuantityProduced int        `json:"quantity_produced"`
 	QuantityRejected int        `json:"quantity_rejected"`
 	Notes            *string    `json:"notes,omitempty"`
@@ -30,6 +31,7 @@ type ListFilter struct {
 	To        *time.Time
 	Shift     string
 	StyleCode string
+	BatchNo   string
 	Limit     int
 	Offset    int
 }

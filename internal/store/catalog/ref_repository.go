@@ -442,3 +442,31 @@ func (r *RefRepository) UpdatePerson(ctx context.Context, q db.DBTX, companyID i
 	}
 	return r.GetPersonByID(ctx, q, companyID, id)
 }
+func (r *RefRepository) ListVendorItems(ctx context.Context, q db.DBTX, companyID int64, vendorID uuid.UUID) ([]*ItemVendor, error) {
+	rows, err := q.Query(ctx, `
+		SELECT iv.item_id, i.name, i.base_uom, iv.vendor_id, v.name, iv.last_rate, iv.last_purchase_at,
+		       iv.lead_time_days, iv.is_preferred
+		FROM item_vendors iv
+		JOIN items i ON i.id = iv.item_id
+		JOIN vendors v ON v.id = iv.vendor_id
+		WHERE i.company_id = $1 AND v.company_id = $1 AND iv.vendor_id = $2 AND i.is_active = true
+		ORDER BY iv.is_preferred DESC, i.name ASC
+	`, companyID, vendorID)
+	if err != nil {
+		return nil, fmt.Errorf("list vendor items: %w", err)
+	}
+	defer rows.Close()
+
+	out := []*ItemVendor{}
+	for rows.Next() {
+		var iv ItemVendor
+		if err := rows.Scan(
+			&iv.ItemID, &iv.ItemName, &iv.BaseUOM, &iv.VendorID, &iv.VendorName,
+			&iv.LastRate, &iv.LastPurchaseAt, &iv.LeadTimeDays, &iv.IsPreferred,
+		); err != nil {
+			return nil, fmt.Errorf("scan vendor item: %w", err)
+		}
+		out = append(out, &iv)
+	}
+	return out, rows.Err()
+}

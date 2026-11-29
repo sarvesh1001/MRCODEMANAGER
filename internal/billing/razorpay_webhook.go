@@ -303,7 +303,7 @@ func (w *RazorpayWebhookService) handlePaymentCaptured(
 		}
 	}
 
-	return w.paySvc.activateOrExtendSubInTx(ctx, tx, pay.CompanyID, pay.PaymentID, amountINR, ActorWebhook, nil)
+	return w.paySvc.activateOrExtendSubInTx(ctx, tx, pay.CompanyID, pay.PaymentID, amountINR, ActorWebhook, nil, pay.InvoiceID)
 }
 
 func (w *RazorpayWebhookService) handlePaymentFailed(

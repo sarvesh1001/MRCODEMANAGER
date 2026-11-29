@@ -137,28 +137,28 @@ type SnapshotPerson struct {
 }
 
 type SnapshotItem struct {
-	ID                uuid.UUID  `json:"id"`
-	QRToken           string     `json:"qr_token"`
-	SKU               *string    `json:"sku,omitempty"`
-	Name              string     `json:"name"`
-	ShortName         *string    `json:"short_name,omitempty"`
-	CategoryID        *uuid.UUID `json:"category_id,omitempty"`
-	ItemClass         string     `json:"item_class"`
-	DefaultIssueMode  string     `json:"default_issue_mode"`
-	ItemType          string     `json:"item_type"`
-	BaseUOM           string     `json:"base_uom"`
-	IssueUOM          string     `json:"issue_uom"`
-	ConversionFactor  float64    `json:"conversion_factor"`
-	ReorderPoint      float64    `json:"reorder_point"`
-	PreferredVendorID *uuid.UUID `json:"preferred_vendor_id,omitempty"`
-	LastPurchaseRate  *float64   `json:"last_purchase_rate,omitempty"`
-	MovingAvgRate     *float64   `json:"moving_avg_rate,omitempty"`
-	DefaultQty        *float64   `json:"default_qty,omitempty"`
-	PhotoURL          *string    `json:"photo_url,omitempty"`
-	IsActive          bool       `json:"is_active"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	ID                   uuid.UUID  `json:"id"`
+	QRToken              string     `json:"qr_token"`
+	SKU                  *string    `json:"sku,omitempty"`
+	Name                 string     `json:"name"`
+	ShortName            *string    `json:"short_name,omitempty"`
+	CategoryID           *uuid.UUID `json:"category_id,omitempty"`
+	ItemClass            string     `json:"item_class"`
+	DefaultIssueMode     string     `json:"default_issue_mode"`
+	ItemType             string     `json:"item_type"`
+	BaseUOM              string     `json:"base_uom"`
+	IssueUOM             string     `json:"issue_uom"`
+	ConversionFactor     float64    `json:"conversion_factor"`
+	ReorderPoint         float64    `json:"reorder_point"`
+	ApprovalThresholdQty *float64   `json:"approval_threshold_qty,omitempty"`
+	PreferredVendorID    *uuid.UUID `json:"preferred_vendor_id,omitempty"`
+	LastPurchaseRate     *float64   `json:"last_purchase_rate,omitempty"`
+	MovingAvgRate        *float64   `json:"moving_avg_rate,omitempty"`
+	DefaultQty           *float64   `json:"default_qty,omitempty"`
+	PhotoURL             *string    `json:"photo_url,omitempty"`
+	IsActive             bool       `json:"is_active"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
-
 type SnapshotReorderRule struct {
 	ID           uuid.UUID `json:"id"`
 	ItemID       uuid.UUID `json:"item_id"`
