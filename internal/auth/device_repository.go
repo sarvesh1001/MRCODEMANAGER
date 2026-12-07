@@ -604,3 +604,86 @@ func nullIfEmpty(s string) *string {
 	}
 	return &s
 }
+func (r *DeviceRepository) EnforceMaxUserSessionsInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	currentDeviceID string,
+	maxSessions int,
+) (evictedDeviceIDs []string, evictedJTIs []uuid.UUID, err error) {
+	if maxSessions <= 0 {
+		return nil, nil, nil
+	}
+
+	// Serialize concurrent logins for the same user so two simultaneous logins
+	// cannot race past the cap.
+	if _, err := tx.Exec(ctx, `
+		SELECT 1 FROM company_users WHERE user_id = $1 FOR UPDATE
+	`, userID); err != nil {
+		return nil, nil, fmt.Errorf("lock company_user for session cap: %w", err)
+	}
+
+	// Re-logging in on the same device replaces its own active session
+	// instead of consuming a second slot.
+	if _, err := tx.Exec(ctx, `
+		UPDATE device_sessions
+		SET revoked_at = now()
+		WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL
+	`, userID, currentDeviceID); err != nil {
+		return nil, nil, fmt.Errorf("revoke same-device prior sessions: %w", err)
+	}
+
+	// Keep the newest (maxSessions - 1) other active sessions; evict older ones.
+	rows, err := tx.Query(ctx, `
+		SELECT id, device_id, jti
+		FROM device_sessions
+		WHERE user_id = $1
+		  AND device_id <> $2
+		  AND revoked_at IS NULL
+		  AND expires_at > now()
+		ORDER BY COALESCE(last_used_at, issued_at) DESC, issued_at DESC
+	`, userID, currentDeviceID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list active user sessions: %w", err)
+	}
+	defer rows.Close()
+
+	keepSlots := maxSessions - 1
+	seen := 0
+	var evictIDs []uuid.UUID
+
+	for rows.Next() {
+		var (
+			id       uuid.UUID
+			deviceID string
+			jti      *uuid.UUID
+		)
+		if err := rows.Scan(&id, &deviceID, &jti); err != nil {
+			return nil, nil, fmt.Errorf("scan active user session: %w", err)
+		}
+		seen++
+		if seen > keepSlots {
+			evictIDs = append(evictIDs, id)
+			evictedDeviceIDs = append(evictedDeviceIDs, deviceID)
+			if jti != nil && *jti != uuid.Nil {
+				evictedJTIs = append(evictedJTIs, *jti)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	rows.Close()
+
+	if len(evictIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE device_sessions
+			SET revoked_at = now()
+			WHERE id = ANY($1::uuid[]) AND revoked_at IS NULL
+		`, evictIDs); err != nil {
+			return nil, nil, fmt.Errorf("revoke excess user sessions: %w", err)
+		}
+	}
+
+	return evictedDeviceIDs, evictedJTIs, nil
+}

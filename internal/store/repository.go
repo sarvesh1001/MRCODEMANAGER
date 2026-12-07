@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/crypto"
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
@@ -31,6 +31,7 @@ func (r *Repository) LockCompany(ctx context.Context, tx pgx.Tx, companyID int64
 	}
 	return nil
 }
+
 func (r *Repository) CountActiveEmployees(ctx context.Context, q db.DBTX, companyID int64) (int64, error) {
 	var n int64
 	err := q.QueryRow(ctx, `
@@ -123,9 +124,6 @@ func (r *Repository) ListRoles(ctx context.Context, q db.DBTX, companyID int64) 
 		return nil, err
 	}
 
-	// N+1 fix: fetch all permissions for every role in a single query.
-	// Ordering by p.bit_index ASC preserves the per-role permission ordering
-	// that the previous per-role queries produced.
 	if len(out) > 0 {
 		roleIDs := make([]uuid.UUID, len(out))
 		byID := make(map[uuid.UUID]*CompanyRole, len(out))
@@ -376,13 +374,11 @@ func (r *Repository) ListEmployees(
 	companyID int64,
 	status string,
 ) ([]*Employee, error) {
-	// Default to active employees when no status is provided.
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status == "" {
 		status = "active"
 	}
 
-	// Validate status before executing the query.
 	switch status {
 	case "active", "inactive", "all":
 	default:
@@ -437,7 +433,6 @@ func (r *Repository) ListEmployees(
 		if err != nil {
 			return nil, err
 		}
-
 		out = append(out, emp)
 	}
 
@@ -445,9 +440,6 @@ func (r *Repository) ListEmployees(
 		return nil, fmt.Errorf("iterate employees: %w", err)
 	}
 
-	// N+1 fix: fetch location grants for every "selected" scope employee in
-	// one query instead of one per employee. Uses ANY($2::uuid[]) so it's a
-	// single indexed range scan against employee_location_access.
 	var selectedUserIDs []uuid.UUID
 	empByID := make(map[uuid.UUID]*Employee)
 	for _, emp := range out {
@@ -485,6 +477,7 @@ func (r *Repository) ListEmployees(
 
 	return out, nil
 }
+
 func (r *Repository) listLocationGrants(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) ([]LocationGrant, error) {
 	rows, err := q.Query(ctx, `
 		SELECT location_id, access_level
@@ -622,12 +615,17 @@ func (r *Repository) CreateLocation(ctx context.Context, tx pgx.Tx, companyID in
 	`, companyID, req.Name, req.BranchCode, req.Code, req.Type, req.Address, req.City, req.State, req.Pincode).Scan(&id)
 	if err != nil {
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			if strings.Contains(pgErr.ConstraintName, "branch_code") {
-				return nil, ErrLocationDuplicateCode
+		if errors.As(err, &pgErr) {
+			if pgErr.Code == "P0001" {
+				return nil, ErrLocationLimitReached
 			}
-			if strings.Contains(pgErr.ConstraintName, "name") {
-				return nil, ErrLocationDuplicateName
+			if pgErr.Code == "23505" {
+				if strings.Contains(pgErr.ConstraintName, "branch_code") {
+					return nil, ErrLocationDuplicateCode
+				}
+				if strings.Contains(pgErr.ConstraintName, "name") {
+					return nil, ErrLocationDuplicateName
+				}
 			}
 		}
 		return nil, fmt.Errorf("insert store location: %w", err)
@@ -752,4 +750,85 @@ func (r *Repository) UpdateCompanyUser(ctx context.Context, tx pgx.Tx, userID uu
 		return fmt.Errorf("update company_user: %w", err)
 	}
 	return nil
+}
+
+func (r *Repository) ListLocationsByStatus(ctx context.Context, q db.DBTX, companyID int64, status string) ([]*Location, error) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		status = "active"
+	}
+	rows, err := q.Query(ctx, `
+		SELECT id, company_id, name, branch_code, code, type, address, city, state, pincode,
+		       is_default, active, created_at, updated_at
+		FROM company_locations
+		WHERE company_id = $1
+		  AND (
+		      $2 = 'all'
+		      OR ($2 = 'active' AND active = true)
+		      OR ($2 = 'inactive' AND active = false)
+		  )
+		ORDER BY is_default DESC, branch_code ASC, code ASC
+	`, companyID, status)
+	if err != nil {
+		return nil, fmt.Errorf("list store locations: %w", err)
+	}
+	defer rows.Close()
+	out := []*Location{}
+	for rows.Next() {
+		l, err := scanStoreLocation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetLocationByID(ctx context.Context, q db.DBTX, companyID, locationID int64) (*Location, error) {
+	row := q.QueryRow(ctx, `
+		SELECT id, company_id, name, branch_code, code, type, address, city, state, pincode,
+		       is_default, active, created_at, updated_at
+		FROM company_locations
+		WHERE company_id = $1 AND id = $2
+	`, companyID, locationID)
+	return scanStoreLocation(row)
+}
+
+func (r *Repository) UpdateLocation(ctx context.Context, tx pgx.Tx, companyID, locationID int64, req UpdateLocationRequest) (*Location, error) {
+	_, err := tx.Exec(ctx, `
+		UPDATE company_locations SET
+			name        = COALESCE($3, name),
+			branch_code = COALESCE($4, branch_code),
+			code        = COALESCE($5, code),
+			type        = COALESCE($6, type),
+			address     = COALESCE($7, address),
+			city        = COALESCE($8, city),
+			state       = COALESCE($9, state),
+			pincode     = COALESCE($10, pincode),
+			active      = COALESCE($11, active),
+			updated_at  = now()
+		WHERE company_id = $1 AND id = $2
+	`,
+		companyID, locationID,
+		req.Name, req.BranchCode, req.Code, req.Type,
+		req.Address, req.City, req.State, req.Pincode, req.Active,
+	)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			if pgErr.Code == "P0001" {
+				return nil, ErrLocationLimitReached
+			}
+			if pgErr.Code == "23505" {
+				if strings.Contains(pgErr.ConstraintName, "branch_code") {
+					return nil, ErrLocationDuplicateCode
+				}
+				if strings.Contains(pgErr.ConstraintName, "name") {
+					return nil, ErrLocationDuplicateName
+				}
+			}
+		}
+		return nil, fmt.Errorf("update store location: %w", err)
+	}
+	return r.GetLocationByID(ctx, tx, companyID, locationID)
 }

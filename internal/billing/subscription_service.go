@@ -105,6 +105,12 @@ func (s *Service) startTrialInTx(
 		return nil, ErrPlanInactive
 	}
 
+	locQty := 1
+	_ = tx.QueryRow(ctx, `SELECT purchased_locations FROM companies WHERE id = $1`, companyID).Scan(&locQty)
+	if locQty < 1 {
+		locQty = 1
+	}
+
 	now := time.Now().UTC()
 	status := SubTrialing
 	var periodEnd time.Time
@@ -120,19 +126,24 @@ func (s *Service) startTrialInTx(
 		periodEnd = now.AddDate(0, 0, CycleMonthly.Days())
 	}
 
+	unitPrice := plan.PriceMonthlyINR
+	totalPrice := unitPrice * float64(locQty)
+
 	sub, err := s.subRepo.Create(ctx, tx, CreateSubscriptionParams{
-		CompanyID:     companyID,
-		PlanCode:      plan.Code,
-		Status:        status,
-		BillingCycle:  CycleMonthly,
-		DurationDays:  CycleMonthly.Days(),
-		PeriodStart:   now,
-		PeriodEnd:     periodEnd,
-		TrialStart:    trialStart,
-		TrialEnd:      trialEnd,
-		PriceLockedIn: plan.PriceMonthlyINR,
-		Currency:      "INR",
-		AutoRenew:     false,
+		CompanyID:         companyID,
+		PlanCode:          plan.Code,
+		Status:            status,
+		BillingCycle:      CycleMonthly,
+		DurationDays:      CycleMonthly.Days(),
+		PeriodStart:       now,
+		PeriodEnd:         periodEnd,
+		TrialStart:        trialStart,
+		TrialEnd:          trialEnd,
+		LocationQuantity:  locQty,
+		UnitPriceLockedIn: unitPrice,
+		PriceLockedIn:     totalPrice,
+		Currency:          "INR",
+		AutoRenew:         false,
 	})
 	if err != nil {
 		return nil, err
@@ -150,6 +161,7 @@ func (s *Service) startTrialInTx(
 		Status:             companyStatus,
 		PeriodStart:        &now,
 		PeriodEnd:          &periodEnd,
+		PurchasedLocations: &locQty,
 	}); err != nil {
 		return nil, err
 	}
@@ -159,16 +171,19 @@ func (s *Service) startTrialInTx(
 		evtType = EventRenewed
 	}
 	if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
-		SubscriptionID: sub.SubscriptionID,
-		CompanyID:      companyID,
-		EventType:      evtType,
-		ToStatus:       strPtr(string(status)),
-		ToPlanCode:     strPtr(string(plan.Code)),
+		SubscriptionID:     sub.SubscriptionID,
+		CompanyID:          companyID,
+		EventType:          evtType,
+		ToStatus:           strPtr(string(status)),
+		ToPlanCode:         strPtr(string(plan.Code)),
+		ToLocationQuantity: &locQty,
 		Metadata: map[string]any{
-			"trial_days":    plan.TrialDays,
-			"period_end":    periodEnd,
-			"price_locked":  plan.PriceMonthlyINR,
-			"billing_cycle": string(CycleMonthly),
+			"trial_days":        plan.TrialDays,
+			"period_end":        periodEnd,
+			"location_quantity": locQty,
+			"unit_price_locked": unitPrice,
+			"price_locked":      totalPrice,
+			"billing_cycle":     string(CycleMonthly),
 		},
 		ActorType: ActorAdmin,
 		ActorID:   &actor.AdminID,
@@ -190,6 +205,137 @@ func (s *Service) startTrialInTx(
 	}
 
 	return sub, nil
+}
+
+// ============================================================
+// UpdateLocationQuantity — add/remove paid godown slots
+// ============================================================
+
+func (s *Service) UpdateLocationQuantity(
+	ctx context.Context,
+	companyID int64,
+	newQuantity int,
+	actor auth.Actor,
+	ip, ua string,
+) (*Subscription, error) {
+	if newQuantity < 1 {
+		return nil, apperr.Validation("INVALID_LOCATION_QUANTITY", "location_quantity must be >= 1")
+	}
+
+	idemKey := idempotency.KeyFromContext(ctx)
+	var result *Subscription
+
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		if hit, cached, err := s.reserveIdemKey(ctx, tx, idemKey); err != nil {
+			return err
+		} else if hit {
+			result = cached
+			return nil
+		}
+
+		current, err := s.subRepo.GetActiveByCompanyIDForUpdate(ctx, tx, companyID)
+		if err != nil {
+			return err
+		}
+		if current.LocationQuantity == newQuantity {
+			result = current
+			return nil
+		}
+
+		var activeCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM company_locations WHERE company_id = $1 AND active = true
+		`, companyID).Scan(&activeCount); err != nil {
+			return fmt.Errorf("count active locations: %w", err)
+		}
+		if newQuantity < activeCount {
+			return apperr.Conflict("ACTIVE_LOCATIONS_EXCEED_QUOTA",
+				fmt.Sprintf("company has %d active godowns; deactivate godowns before reducing limit to %d", activeCount, newQuantity))
+		}
+
+		plan, err := s.planRepo.GetByCode(ctx, tx, current.PlanCode)
+		if err != nil {
+			return err
+		}
+		unitPrice := plan.PriceMonthlyINR
+		if current.BillingCycle == CycleYearly {
+			unitPrice = plan.PriceYearlyINR
+		}
+		newTotal := unitPrice * float64(newQuantity)
+
+		if err := s.subRepo.Update(ctx, tx, current.SubscriptionID, UpdateSubscriptionParams{
+			LocationQuantity:  &newQuantity,
+			UnitPriceLockedIn: &unitPrice,
+			PriceLockedIn:     &newTotal,
+		}); err != nil {
+			return err
+		}
+
+		updated, err := s.subRepo.GetByID(ctx, tx, current.SubscriptionID)
+		if err != nil {
+			return err
+		}
+
+		if err := s.subRepo.SyncCompanyCache(ctx, tx, CompanyCacheUpdate{
+			CompanyID:          companyID,
+			SubscriptionID:     &updated.SubscriptionID,
+			PlanCode:           string(updated.PlanCode),
+			SubscriptionStatus: string(updated.Status),
+			Status:             statusForCompany(updated.Status),
+			PeriodStart:        &updated.PeriodStart,
+			PeriodEnd:          &updated.PeriodEnd,
+			PurchasedLocations: &newQuantity,
+		}); err != nil {
+			return err
+		}
+
+		evtType := EventLocationsAdded
+		if newQuantity < current.LocationQuantity {
+			evtType = EventLocationsRemoved
+		}
+		oldQty := current.LocationQuantity
+		if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
+			SubscriptionID:       updated.SubscriptionID,
+			CompanyID:            companyID,
+			EventType:            evtType,
+			FromStatus:           strPtr(string(current.Status)),
+			ToStatus:             strPtr(string(updated.Status)),
+			FromPlanCode:         strPtr(string(current.PlanCode)),
+			ToPlanCode:           strPtr(string(updated.PlanCode)),
+			FromLocationQuantity: &oldQty,
+			ToLocationQuantity:   &newQuantity,
+			Metadata: map[string]any{
+				"old_quantity": oldQty,
+				"new_quantity": newQuantity,
+				"unit_price":   unitPrice,
+				"old_price":    current.PriceLockedIn,
+				"new_price":    newTotal,
+			},
+			ActorType: ActorAdmin,
+			ActorID:   &actor.AdminID,
+		}); err != nil {
+			return err
+		}
+
+		if err := s.audit.Log(ctx, tx, audit.Entry{
+			Action:     "subscription.update_locations",
+			EntityType: "subscription",
+			EntityID:   updated.SubscriptionID.String(),
+			CompanyID:  &companyID,
+			Actor:      actor,
+			Before:     auditJSONSubscription(current),
+			After:      auditJSONSubscription(updated),
+			IPAddress:  ip,
+			UserAgent:  ua,
+		}); err != nil {
+			return err
+		}
+
+		result = updated
+		s.finalizeIdemKey(ctx, tx, idemKey, 200, updated)
+		return nil
+	})
+	return result, err
 }
 
 // ============================================================
@@ -241,22 +387,31 @@ func (s *Service) ChangePlan(
 		now := time.Now().UTC()
 		direction := "upgrade"
 		evtType := EventUpgraded
-		if planRank(newPlanCode) < planRank(current.PlanCode) {
+		if newPlan.PriceMonthlyINR < current.UnitPriceLockedIn {
 			direction = "downgrade"
 			evtType = EventDowngraded
 		}
 
+		locQty := current.LocationQuantity
+		if locQty < 1 {
+			locQty = 1
+		}
+		unitPrice := newPlan.PriceMonthlyINR
+		if current.BillingCycle == CycleYearly {
+			unitPrice = newPlan.PriceYearlyINR
+		}
+		newPrice := unitPrice * float64(locQty)
+
 		var (
 			newSub                       *Subscription
 			newPeriodStart, newPeriodEnd time.Time
-			newPrice                     float64
 		)
 
 		if current.Status == SubTrialing {
-			newPrice = newPlan.PriceMonthlyINR
 			if err := s.subRepo.Update(ctx, tx, current.SubscriptionID, UpdateSubscriptionParams{
-				PlanCode:      &newPlan.Code,
-				PriceLockedIn: &newPrice,
+				PlanCode:          &newPlan.Code,
+				UnitPriceLockedIn: &unitPrice,
+				PriceLockedIn:     &newPrice,
 			}); err != nil {
 				return err
 			}
@@ -275,20 +430,21 @@ func (s *Service) ChangePlan(
 			}); err != nil {
 				return err
 			}
-			newPrice = newPlan.PriceMonthlyINR
 			newPeriodStart = now
 			newPeriodEnd = now.AddDate(0, 0, current.BillingCycle.Days())
 			newSub, err = s.subRepo.Create(ctx, tx, CreateSubscriptionParams{
-				CompanyID:     companyID,
-				PlanCode:      newPlan.Code,
-				Status:        SubActive,
-				BillingCycle:  current.BillingCycle,
-				DurationDays:  current.BillingCycle.Days(),
-				PeriodStart:   newPeriodStart,
-				PeriodEnd:     newPeriodEnd,
-				PriceLockedIn: newPrice,
-				Currency:      current.Currency,
-				AutoRenew:     current.AutoRenew,
+				CompanyID:         companyID,
+				PlanCode:          newPlan.Code,
+				Status:            SubActive,
+				BillingCycle:      current.BillingCycle,
+				DurationDays:      current.BillingCycle.Days(),
+				PeriodStart:       newPeriodStart,
+				PeriodEnd:         newPeriodEnd,
+				LocationQuantity:  locQty,
+				UnitPriceLockedIn: unitPrice,
+				PriceLockedIn:     newPrice,
+				Currency:          current.Currency,
+				AutoRenew:         current.AutoRenew,
 			})
 			if err != nil {
 				return err
@@ -420,7 +576,6 @@ func (s *Service) Renew(
 			return err
 		}
 
-		// Bug A fix: include plan codes so the event log is self-describing.
 		if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
 			SubscriptionID: sub.SubscriptionID,
 			CompanyID:      companyID,
@@ -547,7 +702,6 @@ func (s *Service) Cancel(
 			return err
 		}
 
-		// Bug A fix: include plan codes so the event log is self-describing.
 		if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
 			SubscriptionID: sub.SubscriptionID,
 			CompanyID:      companyID,
@@ -632,8 +786,6 @@ func (s *Service) Reactivate(
 			return err
 		}
 
-		// Bug C fix: metadata MUST be non-nil — subscription_events.metadata is NOT NULL.
-		// Bug A fix: include plan codes so the event log is self-describing.
 		if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
 			SubscriptionID: sub.SubscriptionID,
 			CompanyID:      companyID,
@@ -697,8 +849,6 @@ func (s *Service) ListPlans(ctx context.Context) ([]*Plan, error) {
 	return s.planRepo.ListPublic(ctx, s.db.DBTX())
 }
 
-// ResolveCompanyID looks up a company's internal ID by its UUID. Used by the
-// HTTP handler to convert path params into IDs before calling service methods.
 func (s *Service) ResolveCompanyID(ctx context.Context, companyUUID uuid.UUID) (int64, error) {
 	var id int64
 	err := s.db.DBTX().QueryRow(ctx,
@@ -762,18 +912,6 @@ func (s *Service) finalizeIdemKey(ctx context.Context, tx pgx.Tx, key string, st
 // ============================================================
 // Small helpers
 // ============================================================
-
-func planRank(code PlanCode) int {
-	switch code {
-	case PlanFree:
-		return 0
-	case PlanStore:
-		return 1
-	case PlanStorePro:
-		return 2
-	}
-	return -1
-}
 
 func statusForCompany(s SubscriptionStatus) string {
 	switch s {

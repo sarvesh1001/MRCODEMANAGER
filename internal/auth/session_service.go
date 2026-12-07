@@ -26,6 +26,20 @@ var (
 	ErrSubscriptionExpired = apperr.PaymentRequired("SUBSCRIPTION_EXPIRED", "company subscription has expired; renew to continue")
 )
 
+// sessionJTICacheTTL is the window during which we trust a cached JTI
+// active/inactive verdict. Short enough that a logout/revoke propagates to
+// every replica quickly, long enough to kill the per-request DB roundtrip
+// under normal load.
+const sessionJTICacheTTL = 15 * time.Second
+const maxConcurrentCompanySessions = 2
+
+type jtiCacheEntry struct {
+	active   bool
+	isAdmin  bool
+	deviceID string
+	adminID  uuid.UUID
+}
+
 type TokenPair struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -64,14 +78,49 @@ type ActorSummary struct {
 }
 
 type SessionService struct {
-	db   *db.Client
-	repo *DeviceRepository
-	jwt  *JWTService
-	log  *slog.Logger
+	db       *db.Client
+	repo     *DeviceRepository
+	jwt      *JWTService
+	log      *slog.Logger
+	jtiCache *ttlCache[uuid.UUID, jtiCacheEntry]
 }
 
 func NewSessionService(dbClient *db.Client, repo *DeviceRepository, jwtSvc *JWTService, log *slog.Logger) *SessionService {
-	return &SessionService{db: dbClient, repo: repo, jwt: jwtSvc, log: log}
+	return &SessionService{
+		db:       dbClient,
+		repo:     repo,
+		jwt:      jwtSvc,
+		log:      log,
+		jtiCache: newTTLCache[uuid.UUID, jtiCacheEntry](sessionJTICacheTTL, hashUUID),
+	}
+}
+
+// evictJTI invalidates a single cached JTI verdict.
+func (s *SessionService) evictJTI(jti uuid.UUID) {
+	s.jtiCache.delete(jti)
+}
+
+// evictDeviceJTIs invalidates every cached company-user JTI bound to the given
+// device. Called on logout-of-device, device revocation, and refresh rotation
+// (where the old access JTI must die immediately even if its natural TTL has
+// not elapsed).
+func (s *SessionService) evictDeviceJTIs(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	s.jtiCache.deleteIf(func(_ uuid.UUID, v jtiCacheEntry) bool {
+		return !v.isAdmin && v.deviceID == deviceID
+	})
+}
+
+// evictAdminJTIs invalidates every cached platform-admin JTI for the given admin.
+func (s *SessionService) evictAdminJTIs(adminID uuid.UUID) {
+	if adminID == uuid.Nil {
+		return
+	}
+	s.jtiCache.deleteIf(func(_ uuid.UUID, v jtiCacheEntry) bool {
+		return v.isAdmin && v.adminID == adminID
+	})
 }
 
 func (s *SessionService) CompleteCompanyUserLogin(
@@ -222,6 +271,11 @@ func (s *SessionService) CompletePlatformAdminLogin(
 // Refresh validates the refresh token, checks company subscription expiry &
 // device status, rotates the refresh token (revoking on reuse), and issues a
 // fresh access JWT with up-to-date permissions and location scope.
+//
+// The revoked old JTI (and, on reuse, all JTIs for the affected device/admin)
+// is evicted from the in-process JTI cache before this method returns so that
+// any concurrent IsSessionActive call in this replica fails immediately rather
+// than waiting out sessionJTICacheTTL.
 func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID, ip, ua string) (*LoginResponse, error) {
 	if rawRefreshToken == "" {
 		return nil, apperr.Validation("MISSING_REFRESH_TOKEN", "refresh_token is required")
@@ -231,6 +285,8 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 	// Try company device_sessions first.
 	var companyResp *LoginResponse
 	var foundCompany bool
+	var revokedCompanyJTI *uuid.UUID
+	var reusedDeviceID string
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		rec, err := s.repo.GetDeviceSessionByRefreshHashForUpdate(ctx, tx, hash)
 		if errors.Is(err, ErrSessionInvalid) {
@@ -244,6 +300,7 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		if rec.RevokedAt != nil {
 			// Reuse of a rotated/revoked refresh token — revoke all sessions on this device.
 			_ = s.repo.RevokeAllDeviceSessionsForUserDevice(ctx, tx, rec.UserID, rec.DeviceID)
+			reusedDeviceID = rec.DeviceID
 			return ErrSessionRevoked
 		}
 		if time.Now().UTC().After(rec.ExpiresAt) {
@@ -272,6 +329,7 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		if err := s.repo.RevokeDeviceSessionByID(ctx, tx, rec.ID); err != nil {
 			return err
 		}
+		revokedCompanyJTI = rec.JTI
 
 		accessTok, jti, _, err := s.jwt.CreateAccessToken(CreateAccessTokenInput{
 			SessionType:       SessionTypeCompanyUser,
@@ -320,8 +378,14 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		}
 		return nil
 	})
+	if reusedDeviceID != "" {
+		s.evictDeviceJTIs(reusedDeviceID)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if revokedCompanyJTI != nil {
+		s.evictJTI(*revokedCompanyJTI)
 	}
 	if foundCompany {
 		return companyResp, nil
@@ -329,6 +393,8 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 
 	// Try platform_admin_sessions.
 	var adminResp *LoginResponse
+	var revokedAdminJTI uuid.UUID
+	var reusedAdminID uuid.UUID
 	err = s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		rec, err := s.repo.GetAdminSessionByRefreshHashForUpdate(ctx, tx, hash)
 		if err != nil {
@@ -336,6 +402,7 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		}
 		if rec.RevokedAt != nil {
 			_ = s.repo.RevokeAllAdminSessions(ctx, tx, rec.AdminID)
+			reusedAdminID = rec.AdminID
 			return ErrSessionRevoked
 		}
 		if time.Now().UTC().After(rec.ExpiresAt) {
@@ -352,6 +419,7 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		if err := s.repo.RevokeAdminSessionByID(ctx, tx, rec.ID); err != nil {
 			return err
 		}
+		revokedAdminJTI = rec.JTI
 
 		accessTok, jti, _, err := s.jwt.CreateAccessToken(CreateAccessTokenInput{
 			SessionType: SessionTypePlatformAdmin,
@@ -391,14 +459,26 @@ func (s *SessionService) Refresh(ctx context.Context, rawRefreshToken, deviceID,
 		}
 		return nil
 	})
+	if reusedAdminID != uuid.Nil {
+		s.evictAdminJTIs(reusedAdminID)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if revokedAdminJTI != uuid.Nil {
+		s.evictJTI(revokedAdminJTI)
 	}
 	return adminResp, nil
 }
 
 func (s *SessionService) Logout(ctx context.Context, actor Actor) error {
-	return s.repo.RevokeByJTI(ctx, s.db.DBTX(), actor)
+	if err := s.repo.RevokeByJTI(ctx, s.db.DBTX(), actor); err != nil {
+		return err
+	}
+	if jti, err := uuid.Parse(actor.JTI); err == nil {
+		s.evictJTI(jti)
+	}
+	return nil
 }
 
 func (s *SessionService) IsSessionActive(ctx context.Context, actor Actor) error {
@@ -406,20 +486,31 @@ func (s *SessionService) IsSessionActive(ctx context.Context, actor Actor) error
 	if err != nil {
 		return ErrSessionInvalid
 	}
+
+	if ent, ok := s.jtiCache.get(jti); ok && ent.isAdmin == actor.IsPlatformAdmin() && (ent.isAdmin || ent.deviceID == actor.DeviceID) {
+		if !ent.active {
+			return ErrSessionRevoked
+		}
+		return nil
+	}
+
 	if actor.IsPlatformAdmin() {
 		ok, err := s.repo.IsAdminJTIActive(ctx, s.db.DBTX(), jti)
 		if err != nil {
 			return err
 		}
+		s.jtiCache.set(jti, jtiCacheEntry{active: ok, isAdmin: true, adminID: actor.AdminID})
 		if !ok {
 			return ErrSessionRevoked
 		}
 		return nil
 	}
+
 	ok, err := s.repo.IsCompanyJTIActive(ctx, s.db.DBTX(), jti, actor.DeviceID)
 	if err != nil {
 		return err
 	}
+	s.jtiCache.set(jti, jtiCacheEntry{active: ok, isAdmin: false, deviceID: actor.DeviceID})
 	if !ok {
 		return ErrSessionRevoked
 	}
@@ -430,9 +521,13 @@ func (s *SessionService) RevokeDevice(ctx context.Context, deviceID string, admi
 	if deviceID == "" {
 		return apperr.Validation("MISSING_DEVICE_ID", "device_id is required")
 	}
-	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		return s.repo.RevokeCompanyDevice(ctx, tx, deviceID, adminID, reason)
 	})
+	if err == nil {
+		s.evictDeviceJTIs(deviceID)
+	}
+	return err
 }
 
 func (s *SessionService) ListCompanyDevices(ctx context.Context, companyID int64) ([]*CompanyDevice, error) {
@@ -445,9 +540,21 @@ func (s *SessionService) issueCompanySession(
 	dev DeviceInfo,
 	ip, ua string,
 ) (*TokenPair, error) {
-	var pair *TokenPair
+	var (
+		pair           *TokenPair
+		evictedDevices []string
+		evictedJTIs    []uuid.UUID
+	)
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if err := s.repo.BindCompanyDeviceInTx(ctx, tx, m.CompanyID, m.UserID, dev); err != nil {
+			return err
+		}
+
+		var err error
+		evictedDevices, evictedJTIs, err = s.repo.EnforceMaxUserSessionsInTx(
+			ctx, tx, m.UserID, dev.DeviceID, maxConcurrentCompanySessions,
+		)
+		if err != nil {
 			return err
 		}
 
@@ -484,9 +591,25 @@ func (s *SessionService) issueCompanySession(
 		}
 		return nil
 	})
+	if err == nil {
+		// Evict cached JTIs for the current device and any evicted old devices
+		// so old access tokens stop working immediately (without waiting for 15m TTL).
+		s.evictDeviceJTIs(dev.DeviceID)
+		for _, did := range evictedDevices {
+			s.evictDeviceJTIs(did)
+		}
+		for _, jti := range evictedJTIs {
+			s.evictJTI(jti)
+		}
+		if len(evictedDevices) > 0 && s.log != nil {
+			s.log.Info("evicted oldest user sessions (max 2 logins)",
+				"user_id", m.UserID,
+				"evicted_devices", len(evictedDevices),
+			)
+		}
+	}
 	return pair, err
 }
-
 func (s *SessionService) issueAdminSession(
 	ctx context.Context,
 	admin *PlatformAdminAuth,

@@ -15,6 +15,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			Post("/", h.Create)
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyView)).
 			Get("/{companyUUID}/limits", h.GetLimits)
+
 		// Single resource
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyView)).
 			Get("/{companyUUID}", h.GetByUUID)
@@ -24,11 +25,16 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			Patch("/{companyUUID}/limits", h.UpdateLimits)
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyUpdate)).
 			Post("/{companyUUID}/owner/reset-password", h.ResetOwnerPassword)
+
 		// Sub-resources
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyView)).
 			Get("/{companyUUID}/locations", h.ListLocations)
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyUpdate)).
 			Post("/{companyUUID}/locations", h.CreateLocation)
+		r.With(auth.RequirePermission(auth.PermPlatformCompanyView)).
+			Get("/{companyUUID}/users", h.ListUsers)
+		r.With(auth.RequirePermission(auth.PermPlatformCompanyUpdate)).
+			Patch("/{companyUUID}/users/{userID}", h.UpdateUser)
 
 		// Status transitions
 		r.With(auth.RequirePermission(auth.PermPlatformCompanyUpdate)).

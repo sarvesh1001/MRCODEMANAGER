@@ -1,3 +1,4 @@
+
 package platform
 
 import (
@@ -44,14 +45,21 @@ func EnsureBootstrapAdmin(
 	if err == nil {
 		// Backfill password only when no password is currently configured.
 		if cfg.Password != "" {
-			if passHash, hErr := auth.HashPassword(cfg.Password); hErr == nil {
-				_, _ = dbClient.DBTX().Exec(ctx, `
-					UPDATE platform_admin_users
-					SET password_hash = $2, password_updated_at = now()
-					WHERE admin_id = $1 AND password_hash IS NULL
-				`, existing, passHash)
+			passHash, hErr := auth.HashPassword(cfg.Password)
+			if hErr != nil {
+				return uuid.Nil, fmt.Errorf("hash bootstrap password: %w", hErr)
+			}
+
+			_, updateErr := dbClient.DBTX().Exec(ctx, `
+				UPDATE platform_admin_users
+				SET password_hash = $2, password_updated_at = now()
+				WHERE admin_id = $1 AND password_hash IS NULL
+			`, existing, passHash)
+			if updateErr != nil {
+				return uuid.Nil, fmt.Errorf("backfill bootstrap password: %w", updateErr)
 			}
 		}
+
 		return existing, nil
 	}
 
@@ -110,7 +118,8 @@ func EnsureBootstrapAdmin(
 				password_hash, password_updated_at
 			) VALUES (
 				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,true,
-				$12, CASE WHEN $12 IS NOT NULL THEN now() ELSE NULL END
+				$12::text,
+				CASE WHEN $12::text IS NOT NULL THEN now() ELSE NULL END
 			)
 			RETURNING admin_id
 		`,

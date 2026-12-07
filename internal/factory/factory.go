@@ -24,6 +24,7 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 	"github.com/bhavikachhabra/mr-store-manager/internal/housekeeping"
 	"github.com/bhavikachhabra/mr-store-manager/internal/idempotency"
+	"github.com/bhavikachhabra/mr-store-manager/internal/obs"
 	"github.com/bhavikachhabra/mr-store-manager/internal/platform"
 	"github.com/bhavikachhabra/mr-store-manager/internal/platform/companies"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store"
@@ -41,6 +42,7 @@ type Factory struct {
 	cfg              *config.Config
 	log              *slog.Logger
 	db               *db.Client
+	metrics          *obs.Metrics
 	cryptoMgr        *crypto.Manager
 	jwtSvc           *auth.JWTService
 	bootstrapAdminID uuid.UUID
@@ -88,6 +90,7 @@ type Factory struct {
 	syncWorker      *storesync.WorkerPool
 	pushWorker      *notifications.PushWorker
 	cleanupWorker   *housekeeping.CleanupWorker
+	bulkWorker      *store.BulkSetupWorker
 
 	companyRepo        *companies.Repository
 	companySvc         *companies.Service
@@ -166,6 +169,7 @@ func verifySchema(ctx context.Context, c *db.Client) error {
 		"notifications", "notification_deliveries", "approval_requests",
 		"stock_take_sessions", "stock_take_lines", "output_entries",
 		"sync_batches", "sync_batch_items",
+		"bulk_setup_jobs",
 		"plans", "subscriptions", "subscription_events",
 		"subscription_invoices", "subscription_invoice_items",
 		"payments", "refunds", "coupons", "coupon_redemptions",
@@ -293,6 +297,13 @@ func (f *Factory) DB() *db.Client              { return f.db }
 func (f *Factory) Crypto() *crypto.Manager     { return f.cryptoMgr }
 func (f *Factory) BootstrapAdminID() uuid.UUID { return f.bootstrapAdminID }
 
+func (f *Factory) Metrics() *obs.Metrics {
+	if f.metrics == nil {
+		f.metrics = obs.NewMetrics(f.db)
+	}
+	return f.metrics
+}
+
 func (f *Factory) Router() chi.Router {
 	f.routerOnce.Do(func() { f.router = buildRouter(f) })
 	return f.router
@@ -316,6 +327,9 @@ func (f *Factory) StartExpiryWorker() {
 
 		f.cleanupWorker = housekeeping.NewCleanupWorker(f.db, f.log)
 		f.cleanupWorker.Start(ctx)
+
+		f.bulkWorker = f.BulkSetupWorker()
+		f.bulkWorker.Start(ctx)
 	})
 }
 
@@ -336,6 +350,9 @@ func (f *Factory) Close() {
 		if f.cleanupWorker != nil {
 			f.cleanupWorker.Stop()
 		}
+		if f.bulkWorker != nil {
+			f.bulkWorker.Stop()
+		}
 		f.db.Close()
 	})
 }
@@ -351,6 +368,8 @@ func (f *Factory) AuditRepository() *audit.Repository {
 func (f *Factory) AuditService() *audit.Service {
 	if f.auditSvc == nil {
 		f.auditSvc = audit.NewService(f.db, *f.AuditRepository())
+		f.auditSvc.SetLogger(f.log)
+		f.auditSvc.SetObserver(f.Metrics())
 	}
 	return f.auditSvc
 }
@@ -595,18 +614,18 @@ func (f *Factory) StoreRepository() *store.Repository {
 	return f.storeRepo
 }
 
-func (f *Factory) StoreService() *store.Service {
-	if f.storeSvc == nil {
-		f.storeSvc = store.NewService(f.db, f.StoreRepository(), f.AuditService(), f.cryptoMgr, f.log)
-	}
-	return f.storeSvc
-}
-
 func (f *Factory) StoreHandler() *store.Handler {
 	if f.storeHdlr == nil {
 		f.storeHdlr = store.NewHandler(f.StoreService())
 	}
 	return f.storeHdlr
+}
+
+func (f *Factory) BulkSetupWorker() *store.BulkSetupWorker {
+	if f.bulkWorker == nil {
+		f.bulkWorker = store.NewBulkSetupWorker(f.db, f.StoreService(), f.log)
+	}
+	return f.bulkWorker
 }
 
 func (f *Factory) CatalogRefRepo() *catalog.RefRepository {
@@ -833,4 +852,13 @@ func (f *Factory) SyncHandler() *storesync.Handler {
 		f.syncHdlr = storesync.NewHandler(f.SyncService())
 	}
 	return f.syncHdlr
+}
+
+func (f *Factory) StoreService() *store.Service {
+	if f.storeSvc == nil {
+		f.storeSvc = store.NewService(f.db, f.StoreRepository(), f.AuditService(), f.cryptoMgr, f.log)
+		f.storeSvc.SetNotifications(f.NotificationsService())
+		f.storeSvc.SetLedger(f.LedgerService())
+	}
+	return f.storeSvc
 }

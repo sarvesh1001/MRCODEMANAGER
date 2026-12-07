@@ -237,6 +237,98 @@ func (r *Repository) CreateCompanyEmployee(
 	return nil
 }
 
+const companyUserSelectCols = `
+	cu.user_id, cu.username, cu.full_name,
+	cu.full_name_encrypted, cu.full_name_encrypted_dek, cu.full_name_key_id,
+	cu.phone_encrypted, cu.phone_encrypted_dek, cu.phone_key_id,
+	cr.role_name, ce.is_active, cu.last_login, ce.joined_at
+`
+
+func (r *Repository) ListCompanyUsers(ctx context.Context, q db.DBTX, companyID int64) ([]*CompanyUserRow, error) {
+	rows, err := q.Query(ctx, `
+		SELECT `+companyUserSelectCols+`
+		FROM company_employees ce
+		JOIN company_users cu ON cu.user_id = ce.user_id
+		JOIN company_roles cr ON cr.role_id = ce.role_id
+		WHERE ce.company_id = $1
+		ORDER BY cr.role_level ASC, ce.joined_at ASC
+	`, companyID)
+	if err != nil {
+		return nil, fmt.Errorf("list company users: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]*CompanyUserRow, 0, 8)
+	for rows.Next() {
+		u, err := scanCompanyUserRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetCompanyUser(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) (*CompanyUserRow, error) {
+	row := q.QueryRow(ctx, `
+		SELECT `+companyUserSelectCols+`
+		FROM company_employees ce
+		JOIN company_users cu ON cu.user_id = ce.user_id
+		JOIN company_roles cr ON cr.role_id = ce.role_id
+		WHERE ce.company_id = $1 AND ce.user_id = $2
+	`, companyID, userID)
+	return scanCompanyUserRow(row)
+}
+
+type UpdateCompanyUserParams struct {
+	Username          *string
+	FullName          *string
+	FullNameEncrypted []byte
+	FullNameDEK       *string
+	FullNameKeyID     *uuid.UUID
+	PhoneHash         *string
+	PhoneEncrypted    []byte
+	PhoneDEK          *string
+	PhoneKeyID        *uuid.UUID
+}
+
+func (r *Repository) UpdateCompanyUser(ctx context.Context, q db.DBTX, userID uuid.UUID, p UpdateCompanyUserParams) error {
+	tag, err := q.Exec(ctx, `
+		UPDATE company_users SET
+			username                = COALESCE($2, username),
+			full_name               = COALESCE($3, full_name),
+			full_name_encrypted     = COALESCE($4, full_name_encrypted),
+			full_name_encrypted_dek = COALESCE($5, full_name_encrypted_dek),
+			full_name_key_id        = COALESCE($6, full_name_key_id),
+			phone_hash              = COALESCE($7, phone_hash),
+			phone_encrypted         = COALESCE($8, phone_encrypted),
+			phone_encrypted_dek     = COALESCE($9, phone_encrypted_dek),
+			phone_key_id            = COALESCE($10, phone_key_id),
+			updated_at              = now()
+		WHERE user_id = $1
+	`, userID,
+		p.Username,
+		p.FullName, p.FullNameEncrypted, p.FullNameDEK, p.FullNameKeyID,
+		p.PhoneHash, p.PhoneEncrypted, p.PhoneDEK, p.PhoneKeyID,
+	)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			switch {
+			case strings.Contains(pgErr.ConstraintName, "username"):
+				return ErrOwnerUsernameTaken
+			case strings.Contains(pgErr.ConstraintName, "phone_hash"):
+				return ErrOwnerPhoneTaken
+			}
+		}
+		return fmt.Errorf("update company_user: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrCompanyUserNotFound
+	}
+	return nil
+}
+
 func (r *Repository) CreateLocation(ctx context.Context, q db.DBTX, companyID int64, p CreateLocationRequest) (int64, error) {
 	var id int64
 	err := q.QueryRow(ctx, `
@@ -528,6 +620,23 @@ func scanLocation(row interface{ Scan(...any) error }) (*CompanyLocation, error)
 	l.State = state
 	l.Pincode = pincode
 	return &l, nil
+}
+
+func scanCompanyUserRow(row interface{ Scan(...any) error }) (*CompanyUserRow, error) {
+	var u CompanyUserRow
+	err := row.Scan(
+		&u.UserID, &u.Username, &u.FullName,
+		&u.FullNameEncrypted, &u.FullNameEncryptedDEK, &u.FullNameKeyID,
+		&u.PhoneEncrypted, &u.PhoneEncryptedDEK, &u.PhoneKeyID,
+		&u.RoleName, &u.IsActive, &u.LastLogin, &u.JoinedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrCompanyUserNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("scan company user: %w", err)
+	}
+	return &u, nil
 }
 
 func (r *Repository) CountActiveLocations(ctx context.Context, q db.DBTX, companyID int64) (int64, error) {

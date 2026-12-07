@@ -175,11 +175,61 @@ func (h *Handler) ListLocations(w http.ResponseWriter, r *http.Request) {
 	h.Success(w, items)
 }
 
+// GET /platform/companies/{companyUUID}/users
+func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
+	companyUUID, ok := h.parseUUID(w, r)
+	if !ok {
+		return
+	}
+	users, err := h.svc.ListUsers(r.Context(), companyUUID)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, users)
+}
+
+// PATCH /platform/companies/{companyUUID}/users/{userID}
+func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
+	companyUUID, ok := h.parseUUID(w, r)
+	if !ok {
+		return
+	}
+	userID, ok := h.parseUserID(w, r)
+	if !ok {
+		return
+	}
+
+	var req UpdateCompanyUserRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+
+	actor := h.MustActor(r.Context())
+	updated, err := h.svc.UpdateUser(r.Context(), companyUUID, userID, req, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, updated)
+}
+
 func (h *Handler) parseUUID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	s := chi.URLParam(r, "companyUUID")
 	id, err := uuid.Parse(s)
 	if err != nil {
 		apperr.WriteError(w, apperr.Validation("INVALID_UUID", "company_uuid must be a UUID"))
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+func (h *Handler) parseUserID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	s := chi.URLParam(r, "userID")
+	id, err := uuid.Parse(s)
+	if err != nil {
+		apperr.WriteError(w, apperr.Validation("INVALID_USER_ID", "user_id must be a UUID"))
 		return uuid.Nil, false
 	}
 	return id, true
@@ -213,6 +263,7 @@ func (h *Handler) GetLimits(w http.ResponseWriter, r *http.Request) {
 		IsItemsOverride:     view.Limits.ItemsIsOverride,
 	})
 }
+
 func (h *Handler) ResetOwnerPassword(w http.ResponseWriter, r *http.Request) {
 	companyUUID, ok := h.parseUUID(w, r)
 	if !ok {

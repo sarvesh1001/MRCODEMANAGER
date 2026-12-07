@@ -13,17 +13,11 @@ import (
 type PlanCode string
 
 const (
-	PlanFree     PlanCode = "free"
-	PlanStore    PlanCode = "store"
-	PlanStorePro PlanCode = "store_pro"
+	PlanStore PlanCode = "store"
 )
 
 func (p PlanCode) Valid() bool {
-	switch p {
-	case PlanFree, PlanStore, PlanStorePro:
-		return true
-	}
-	return false
+	return p == PlanStore
 }
 
 func (p PlanCode) String() string { return string(p) }
@@ -79,6 +73,8 @@ const (
 	EventTrialEnded       EventType = "trial_ended"
 	EventUpgraded         EventType = "upgraded"
 	EventDowngraded       EventType = "downgraded"
+	EventLocationsAdded   EventType = "locations_added"
+	EventLocationsRemoved EventType = "locations_removed"
 	EventRenewed          EventType = "renewed"
 	EventPaymentSucceeded EventType = "payment_succeeded"
 	EventPaymentFailed    EventType = "payment_failed"
@@ -237,10 +233,6 @@ const (
 // ============================================================
 // Features — the JSONB payload on plans
 // ============================================================
-//
-// Feature flags are plan-level only, never per-company. If a customer needs
-// a feature turned on, they upgrade (or you add a new plan with it enabled).
-// Avoid "companies.features_override" — it defeats the pricing model.
 
 type Features struct {
 	QRScan           bool `json:"qr_scan"`
@@ -252,7 +244,6 @@ type Features struct {
 	StockTake        bool `json:"stock_take"`
 }
 
-// FeatureKey is used by RequireFeature middleware and HasFeature helpers.
 type FeatureKey string
 
 const (
@@ -265,8 +256,6 @@ const (
 	FeatureStockTake        FeatureKey = "stock_take"
 )
 
-// HasFeature returns true if f[key] is enabled. Unknown keys return false
-// (safer default — a typo in a feature name means "deny", not "allow").
 func (f Features) HasFeature(key FeatureKey) bool {
 	switch key {
 	case FeatureQRScan:
@@ -291,16 +280,15 @@ func (f Features) HasFeature(key FeatureKey) bool {
 // Domain models — 1:1 with tables
 // ============================================================
 
-// Plan — the pricing catalog row. Read-only from application code; admins
-// change plans via direct SQL (or a future admin endpoint).
 type Plan struct {
 	Code                PlanCode  `json:"code"`
 	Name                string    `json:"name"`
 	Description         *string   `json:"description,omitempty"`
+	PricingModel        string    `json:"pricing_model"`
 	PriceMonthlyINR     float64   `json:"price_monthly_inr"`
 	PriceYearlyINR      float64   `json:"price_yearly_inr"`
 	MaxUsers            int       `json:"max_users"`     // -1 = unlimited
-	MaxLocations        int       `json:"max_locations"` // -1 = unlimited
+	MaxLocations        int       `json:"max_locations"` // locations per paid unit (1 for per_location)
 	MaxItems            int       `json:"max_items"`     // -1 = unlimited
 	TrialDays           int       `json:"trial_days"`
 	Features            Features  `json:"features"`
@@ -313,18 +301,10 @@ type Plan struct {
 	UpdatedAt           time.Time `json:"updated_at"`
 }
 
-// IsUnlimited returns true if any of the three quota fields is -1.
 func (p Plan) HasUnlimitedUsers() bool     { return p.MaxUsers == -1 }
 func (p Plan) HasUnlimitedLocations() bool { return p.MaxLocations == -1 }
 func (p Plan) HasUnlimitedItems() bool     { return p.MaxItems == -1 }
 
-// Subscription — one row per continuous paid relationship.
-//
-// Invariants (enforced by DB):
-//   - Exactly one active subscription per company (partial unique index)
-//   - period_end > period_start (CHECK)
-//   - price_locked_in is what the customer actually agreed to; plan changes
-//     do NOT affect it until they renew/re-sign
 type Subscription struct {
 	SubscriptionID        uuid.UUID          `json:"subscription_id"`
 	CompanyID             int64              `json:"-"`
@@ -336,6 +316,8 @@ type Subscription struct {
 	PeriodEnd             time.Time          `json:"period_end"`
 	TrialStart            *time.Time         `json:"trial_start,omitempty"`
 	TrialEnd              *time.Time         `json:"trial_end,omitempty"`
+	LocationQuantity      int                `json:"location_quantity"`
+	UnitPriceLockedIn     float64            `json:"unit_price_locked_in"`
 	PriceLockedIn         float64            `json:"price_locked_in"`
 	Currency              string             `json:"currency"`
 	AutoRenew             bool               `json:"auto_renew"`
@@ -350,13 +332,11 @@ type Subscription struct {
 	UpdatedAt             time.Time          `json:"updated_at"`
 }
 
-// DaysRemaining returns floor((period_end - now) / 24h). Negative if past.
 func (s Subscription) DaysRemaining() int {
 	d := time.Until(s.PeriodEnd)
 	return int(d.Hours() / 24)
 }
 
-// IsInTrial returns true if status is trialing AND we haven't passed trial_end.
 func (s Subscription) IsInTrial() bool {
 	if s.Status != SubTrialing || s.TrialEnd == nil {
 		return false
@@ -364,36 +344,33 @@ func (s Subscription) IsInTrial() bool {
 	return time.Now().Before(*s.TrialEnd)
 }
 
-// IsUsable returns true if the subscription allows normal product use.
 func (s Subscription) IsUsable() bool {
 	if s.Status.IsActiveOrTrialing() {
 		return true
 	}
-	// past_due within grace: still usable
 	if s.Status == SubPastDue {
 		return true
 	}
 	return false
 }
 
-// SubscriptionEvent — typed audit trail of state transitions.
-// Separate from audit_log so it's queryable without JSONB parsing.
 type SubscriptionEvent struct {
-	EventID        uuid.UUID      `json:"event_id"`
-	SubscriptionID uuid.UUID      `json:"subscription_id"`
-	CompanyID      int64          `json:"-"`
-	EventType      EventType      `json:"event_type"`
-	FromStatus     *string        `json:"from_status,omitempty"`
-	ToStatus       *string        `json:"to_status,omitempty"`
-	FromPlanCode   *string        `json:"from_plan_code,omitempty"`
-	ToPlanCode     *string        `json:"to_plan_code,omitempty"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
-	ActorType      ActorType      `json:"actor_type"`
-	ActorID        *uuid.UUID     `json:"actor_id,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
+	EventID              uuid.UUID      `json:"event_id"`
+	SubscriptionID       uuid.UUID      `json:"subscription_id"`
+	CompanyID            int64          `json:"-"`
+	EventType            EventType      `json:"event_type"`
+	FromStatus           *string        `json:"from_status,omitempty"`
+	ToStatus             *string        `json:"to_status,omitempty"`
+	FromPlanCode         *string        `json:"from_plan_code,omitempty"`
+	ToPlanCode           *string        `json:"to_plan_code,omitempty"`
+	FromLocationQuantity *int           `json:"from_location_quantity,omitempty"`
+	ToLocationQuantity   *int           `json:"to_location_quantity,omitempty"`
+	Metadata             map[string]any `json:"metadata,omitempty"`
+	ActorType            ActorType      `json:"actor_type"`
+	ActorID              *uuid.UUID     `json:"actor_id,omitempty"`
+	CreatedAt            time.Time      `json:"created_at"`
 }
 
-// SubscriptionInvoice — the bill for one billing period (or ad-hoc charge).
 type SubscriptionInvoice struct {
 	InvoiceID      uuid.UUID     `json:"invoice_id"`
 	CompanyID      int64         `json:"-"`
@@ -423,7 +400,6 @@ type SubscriptionInvoice struct {
 
 func (i SubscriptionInvoice) IsPaid() bool { return i.Status == InvoicePaid }
 
-// IsOverdue returns true if status is open AND due date has passed.
 func (i SubscriptionInvoice) IsOverdue() bool {
 	if i.Status != InvoiceOpen || i.DueAt == nil {
 		return false
@@ -431,7 +407,6 @@ func (i SubscriptionInvoice) IsOverdue() bool {
 	return time.Now().After(*i.DueAt)
 }
 
-// InvoiceItem — one line on an invoice. quantity is NUMERIC for proration.
 type InvoiceItem struct {
 	ItemID      uuid.UUID  `json:"item_id"`
 	InvoiceID   uuid.UUID  `json:"invoice_id"`
@@ -447,11 +422,6 @@ type InvoiceItem struct {
 	CreatedAt   time.Time  `json:"created_at"`
 }
 
-// Payment — one payment attempt against one invoice.
-//
-// UNIQUE (gateway, gateway_payment_id) enforces idempotency at DB level:
-// a Razorpay webhook retry cannot create a second payment row for the
-// same transaction.
 type Payment struct {
 	PaymentID        uuid.UUID      `json:"payment_id"`
 	CompanyID        int64          `json:"-"`
@@ -476,8 +446,6 @@ type Payment struct {
 	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
-// Refund — separate entity, not a mutation of payments.
-// Its own gateway ID, its own audit trail.
 type Refund struct {
 	RefundID        uuid.UUID      `json:"refund_id"`
 	PaymentID       uuid.UUID      `json:"payment_id"`
@@ -492,7 +460,6 @@ type Refund struct {
 	CreatedAt       time.Time      `json:"created_at"`
 }
 
-// Coupon — promo code. discount_value is percentage (1-100) or fixed INR.
 type Coupon struct {
 	CouponID            uuid.UUID     `json:"coupon_id"`
 	Code                string        `json:"code"`
@@ -511,7 +478,6 @@ type Coupon struct {
 	UpdatedAt           time.Time     `json:"updated_at"`
 }
 
-// IsValidNow returns true if the coupon can currently be redeemed.
 func (c Coupon) IsValidNow() bool {
 	if !c.IsActive {
 		return false
@@ -529,8 +495,6 @@ func (c Coupon) IsValidNow() bool {
 	return true
 }
 
-// AppliesToPlan returns true if the coupon can be used for planCode.
-// Empty ApplicablePlanCodes means "all plans".
 func (c Coupon) AppliesToPlan(planCode PlanCode) bool {
 	if len(c.ApplicablePlanCodes) == 0 {
 		return true
@@ -543,7 +507,6 @@ func (c Coupon) AppliesToPlan(planCode PlanCode) bool {
 	return false
 }
 
-// ApplyToPrice returns the discounted price for a given amount.
 func (c Coupon) ApplyToPrice(price float64) float64 {
 	switch c.DiscountType {
 	case DiscountPercent:
@@ -558,8 +521,6 @@ func (c Coupon) ApplyToPrice(price float64) float64 {
 	return price
 }
 
-// CouponRedemption — one row per (coupon, company) pair. UNIQUE constraint
-// prevents double-redemption regardless of application bugs.
 type CouponRedemption struct {
 	RedemptionID    uuid.UUID  `json:"redemption_id"`
 	CouponID        uuid.UUID  `json:"coupon_id"`
@@ -570,10 +531,6 @@ type CouponRedemption struct {
 	RedeemedAt      time.Time  `json:"redeemed_at"`
 }
 
-// SubscriptionReminder — scheduled outbound message.
-//
-// UNIQUE (subscription_id, reminder_type) ensures "trial_ending_7d" fires
-// exactly once per subscription — even if the cron job is retried 12 times.
 type SubscriptionReminder struct {
 	ReminderID     uuid.UUID        `json:"reminder_id"`
 	CompanyID      int64            `json:"-"`
@@ -589,10 +546,6 @@ type SubscriptionReminder struct {
 	CreatedAt      time.Time        `json:"created_at"`
 }
 
-// WebhookEvent — gateway callback, stored raw for debugging and idempotency.
-//
-// UNIQUE (gateway, gateway_event_id) ensures a retry from Razorpay only
-// processes once.
 type WebhookEvent struct {
 	EventID        uuid.UUID      `json:"event_id"`
 	Gateway        Gateway        `json:"gateway"`
@@ -606,8 +559,6 @@ type WebhookEvent struct {
 	ProcessedAt    *time.Time     `json:"processed_at,omitempty"`
 }
 
-// BillingContact — the finance person who receives invoices.
-// Distinct from companies.contact_* which is the sales contact.
 type BillingContact struct {
 	ContactID uuid.UUID `json:"contact_id"`
 	CompanyID int64     `json:"-"`

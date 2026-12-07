@@ -30,38 +30,49 @@ func (r *SubscriptionRepository) Client() *db.Client { return r.client }
 // ============================================================
 
 type CreateSubscriptionParams struct {
-	CompanyID       int64
-	PlanCode        PlanCode
-	Status          SubscriptionStatus
-	BillingCycle    BillingCycle
-	DurationDays    int
-	PeriodStart     time.Time
-	PeriodEnd       time.Time
-	TrialStart      *time.Time
-	TrialEnd        *time.Time
-	PriceLockedIn   float64
-	Currency        string
-	AutoRenew       bool
-	Gateway         *Gateway
-	GatewaySubID    *string
-	GatewayCustomer *string
-	PaymentLink     *string
+	CompanyID         int64
+	PlanCode          PlanCode
+	Status            SubscriptionStatus
+	BillingCycle      BillingCycle
+	DurationDays      int
+	PeriodStart       time.Time
+	PeriodEnd         time.Time
+	TrialStart        *time.Time
+	TrialEnd          *time.Time
+	LocationQuantity  int
+	UnitPriceLockedIn float64
+	PriceLockedIn     float64
+	Currency          string
+	AutoRenew         bool
+	Gateway           *Gateway
+	GatewaySubID      *string
+	GatewayCustomer   *string
+	PaymentLink       *string
 }
 
 func (r *SubscriptionRepository) Create(ctx context.Context, q db.DBTX, p CreateSubscriptionParams) (*Subscription, error) {
+	locQty := p.LocationQuantity
+	if locQty < 1 {
+		locQty = 1
+	}
+	unitPrice := p.UnitPriceLockedIn
+	if unitPrice == 0 && p.PriceLockedIn > 0 {
+		unitPrice = p.PriceLockedIn / float64(locQty)
+	}
+
 	var subID uuid.UUID
 	err := q.QueryRow(ctx, `
 		INSERT INTO subscriptions (
 			company_id, plan_code, status, billing_cycle, duration_days,
 			period_start, period_end, trial_start, trial_end,
-			price_locked_in, currency, auto_renew,
+			location_quantity, unit_price_locked_in, price_locked_in, currency, auto_renew,
 			gateway, gateway_subscription_id, gateway_customer_id, payment_link
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		RETURNING subscription_id
 	`,
 		p.CompanyID, string(p.PlanCode), string(p.Status), string(p.BillingCycle), p.DurationDays,
 		p.PeriodStart, p.PeriodEnd, p.TrialStart, p.TrialEnd,
-		p.PriceLockedIn, p.Currency, p.AutoRenew,
+		locQty, unitPrice, p.PriceLockedIn, p.Currency, p.AutoRenew,
 		gatewayStr(p.Gateway), p.GatewaySubID, p.GatewayCustomer, p.PaymentLink,
 	).Scan(&subID)
 	if err != nil {
@@ -82,7 +93,7 @@ func (r *SubscriptionRepository) Create(ctx context.Context, q db.DBTX, p Create
 const subSelectCols = `
 	subscription_id, company_id, plan_code, status, billing_cycle, duration_days,
 	period_start, period_end, trial_start, trial_end,
-	price_locked_in, currency, auto_renew, cancel_at_period_end,
+	location_quantity, unit_price_locked_in, price_locked_in, currency, auto_renew, cancel_at_period_end,
 	canceled_at, cancel_reason,
 	gateway, gateway_subscription_id, gateway_customer_id, payment_link,
 	created_at, updated_at
@@ -95,8 +106,6 @@ func (r *SubscriptionRepository) GetByID(ctx context.Context, q db.DBTX, subID u
 	return scanSubscription(row)
 }
 
-// GetActiveByCompanyID returns the company's current usable subscription
-// (status IN trialing, active, past_due). At most one row by the unique index.
 func (r *SubscriptionRepository) GetActiveByCompanyID(ctx context.Context, q db.DBTX, companyID int64) (*Subscription, error) {
 	row := q.QueryRow(ctx, `
 		SELECT `+subSelectCols+` FROM subscriptions
@@ -105,8 +114,6 @@ func (r *SubscriptionRepository) GetActiveByCompanyID(ctx context.Context, q db.
 	return scanSubscription(row)
 }
 
-// GetActiveByCompanyIDForUpdate is the same query with a row lock, used inside
-// state-transition transactions so concurrent calls serialize correctly.
 func (r *SubscriptionRepository) GetActiveByCompanyIDForUpdate(ctx context.Context, q db.DBTX, companyID int64) (*Subscription, error) {
 	row := q.QueryRow(ctx, `
 		SELECT `+subSelectCols+` FROM subscriptions
@@ -155,6 +162,8 @@ type UpdateSubscriptionParams struct {
 	Status            *SubscriptionStatus
 	PeriodStart       *time.Time
 	PeriodEnd         *time.Time
+	LocationQuantity  *int
+	UnitPriceLockedIn *float64
 	PriceLockedIn     *float64
 	AutoRenew         *bool
 	CancelAtPeriodEnd *bool
@@ -190,18 +199,20 @@ func (r *SubscriptionRepository) Update(ctx context.Context, q db.DBTX, subID uu
 			status                = COALESCE($5, status),
 			period_start          = COALESCE($6, period_start),
 			period_end            = COALESCE($7, period_end),
-			price_locked_in       = COALESCE($8, price_locked_in),
-			auto_renew            = COALESCE($9, auto_renew),
-			cancel_at_period_end  = COALESCE($10, cancel_at_period_end),
-			canceled_at           = COALESCE($11, canceled_at),
-			cancel_reason         = COALESCE($12, cancel_reason),
+			location_quantity     = COALESCE($8, location_quantity),
+			unit_price_locked_in  = COALESCE($9, unit_price_locked_in),
+			price_locked_in       = COALESCE($10, price_locked_in),
+			auto_renew            = COALESCE($11, auto_renew),
+			cancel_at_period_end  = COALESCE($12, cancel_at_period_end),
+			canceled_at           = COALESCE($13, canceled_at),
+			cancel_reason         = COALESCE($14, cancel_reason),
 			updated_at            = now()
 		WHERE subscription_id = $1
 	`,
 		subID,
 		planCode, cycleStr, p.DurationDays, status,
 		p.PeriodStart, p.PeriodEnd,
-		p.PriceLockedIn, autoRenew,
+		p.LocationQuantity, p.UnitPriceLockedIn, p.PriceLockedIn, autoRenew,
 		cancelAtPeriodEnd,
 		p.CanceledAt, p.CancelReason,
 	)
@@ -218,16 +229,6 @@ func (r *SubscriptionRepository) Update(ctx context.Context, q db.DBTX, subID uu
 // Company cache sync — the dual-write
 // ============================================================
 
-// CompanyCacheUpdate pushes subscription state onto companies for fast reads
-// by auth middleware + ResolveLimits.
-//
-// SubscriptionID nil = free plan (no subscription row). If a subscription exists,
-// always pass its ID (even on immediate cancel — you want it discoverable).
-//
-// PlanCode is the effective plan after the transition. Critical — ResolveLimits
-// reads companies.plan first; if you forget this field, plan changes silently
-// don't affect limit enforcement (the test that masked this bug updated both
-// tables manually, which the endpoint path would NOT do).
 type CompanyCacheUpdate struct {
 	CompanyID          int64
 	SubscriptionID     *uuid.UUID
@@ -237,6 +238,7 @@ type CompanyCacheUpdate struct {
 	PeriodStart        *time.Time
 	PeriodEnd          *time.Time
 	GracePeriodEndsAt  *time.Time
+	PurchasedLocations *int
 }
 
 func (r *SubscriptionRepository) SyncCompanyCache(ctx context.Context, q db.DBTX, u CompanyCacheUpdate) error {
@@ -249,11 +251,12 @@ func (r *SubscriptionRepository) SyncCompanyCache(ctx context.Context, q db.DBTX
 			current_period_start    = $6,
 			current_period_end      = $7,
 			grace_period_ends_at    = $8,
+			purchased_locations     = COALESCE($9, purchased_locations),
 			updated_at              = now()
 		WHERE id = $1
 	`,
 		u.CompanyID, u.SubscriptionID, u.PlanCode, u.SubscriptionStatus, u.Status,
-		u.PeriodStart, u.PeriodEnd, u.GracePeriodEndsAt,
+		u.PeriodStart, u.PeriodEnd, u.GracePeriodEndsAt, u.PurchasedLocations,
 	)
 	if err != nil {
 		return fmt.Errorf("sync company cache: %w", err)
@@ -269,16 +272,18 @@ func (r *SubscriptionRepository) SyncCompanyCache(ctx context.Context, q db.DBTX
 // ============================================================
 
 type AppendEventParams struct {
-	SubscriptionID uuid.UUID
-	CompanyID      int64
-	EventType      EventType
-	FromStatus     *string
-	ToStatus       *string
-	FromPlanCode   *string
-	ToPlanCode     *string
-	Metadata       map[string]any
-	ActorType      ActorType
-	ActorID        *uuid.UUID
+	SubscriptionID       uuid.UUID
+	CompanyID            int64
+	EventType            EventType
+	FromStatus           *string
+	ToStatus             *string
+	FromPlanCode         *string
+	ToPlanCode           *string
+	FromLocationQuantity *int
+	ToLocationQuantity   *int
+	Metadata             map[string]any
+	ActorType            ActorType
+	ActorID              *uuid.UUID
 }
 
 func (r *SubscriptionRepository) AppendEvent(ctx context.Context, q db.DBTX, p AppendEventParams) error {
@@ -291,17 +296,19 @@ func (r *SubscriptionRepository) AppendEvent(ctx context.Context, q db.DBTX, p A
 		metaJSON = b
 	}
 	if metaJSON == nil {
-		metaJSON = []byte("{}") // ← column is NOT NULL; never send nil
+		metaJSON = []byte("{}")
 	}
 	_, err := q.Exec(ctx, `
 		INSERT INTO subscription_events (
 			subscription_id, company_id, event_type,
 			from_status, to_status, from_plan_code, to_plan_code,
+			from_location_quantity, to_location_quantity,
 			metadata, actor_type, actor_id
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 	`,
 		p.SubscriptionID, p.CompanyID, string(p.EventType),
 		p.FromStatus, p.ToStatus, p.FromPlanCode, p.ToPlanCode,
+		p.FromLocationQuantity, p.ToLocationQuantity,
 		metaJSON, string(p.ActorType), p.ActorID,
 	)
 	if err != nil {
@@ -320,6 +327,7 @@ func (r *SubscriptionRepository) ListEventsByCompanyID(ctx context.Context, q db
 	rows, err := q.Query(ctx, `
 		SELECT event_id, subscription_id, company_id, event_type,
 		       from_status, to_status, from_plan_code, to_plan_code,
+		       from_location_quantity, to_location_quantity,
 		       metadata, actor_type, actor_id, created_at
 		FROM subscription_events
 		WHERE company_id = $1
@@ -345,7 +353,6 @@ func (r *SubscriptionRepository) ListEventsByCompanyID(ctx context.Context, q db
 // Queries for the expiry worker
 // ============================================================
 
-// FindTrialsExpiring returns trials whose trial_end passed before `before`.
 func (r *SubscriptionRepository) FindTrialsExpiring(ctx context.Context, q db.DBTX, before time.Time) ([]*Subscription, error) {
 	return r.findMany(ctx, q, `
 		SELECT `+subSelectCols+` FROM subscriptions
@@ -355,7 +362,6 @@ func (r *SubscriptionRepository) FindTrialsExpiring(ctx context.Context, q db.DB
 	`, before)
 }
 
-// FindActiveExpiring returns active subs whose period_end passed.
 func (r *SubscriptionRepository) FindActiveExpiring(ctx context.Context, q db.DBTX, before time.Time) ([]*Subscription, error) {
 	return r.findMany(ctx, q, `
 		SELECT `+subSelectCols+` FROM subscriptions
@@ -365,8 +371,6 @@ func (r *SubscriptionRepository) FindActiveExpiring(ctx context.Context, q db.DB
 	`, before)
 }
 
-// FindCanceledAtPeriodEnd returns active subs whose period_end passed AND they
-// requested cancel_at_period_end — these transition straight to canceled.
 func (r *SubscriptionRepository) FindCanceledAtPeriodEnd(ctx context.Context, q db.DBTX, before time.Time) ([]*Subscription, error) {
 	return r.findMany(ctx, q, `
 		SELECT `+subSelectCols+` FROM subscriptions
@@ -376,13 +380,12 @@ func (r *SubscriptionRepository) FindCanceledAtPeriodEnd(ctx context.Context, q 
 	`, before)
 }
 
-// FindExpiredGrace returns past_due subs whose grace_period_ends_at has passed.
-// Grace lives on companies.grace_period_ends_at, not subscriptions.
 func (r *SubscriptionRepository) FindExpiredGrace(ctx context.Context, q db.DBTX, before time.Time) ([]*Subscription, error) {
 	return r.findMany(ctx, q, `
 		SELECT s.subscription_id, s.company_id, s.plan_code, s.status, s.billing_cycle,
 		       s.duration_days, s.period_start, s.period_end, s.trial_start, s.trial_end,
-		       s.price_locked_in, s.currency, s.auto_renew, s.cancel_at_period_end,
+		       s.location_quantity, s.unit_price_locked_in, s.price_locked_in,
+		       s.currency, s.auto_renew, s.cancel_at_period_end,
 		       s.canceled_at, s.cancel_reason,
 		       s.gateway, s.gateway_subscription_id, s.gateway_customer_id, s.payment_link,
 		       s.created_at, s.updated_at
@@ -427,7 +430,8 @@ func scanSubscription(row interface{ Scan(...any) error }) (*Subscription, error
 	err := row.Scan(
 		&s.SubscriptionID, &s.CompanyID, &planCode, &status, &billingCycle, &s.DurationDays,
 		&s.PeriodStart, &s.PeriodEnd, &trialStart, &trialEnd,
-		&s.PriceLockedIn, &s.Currency, &s.AutoRenew, &s.CancelAtPeriodEnd,
+		&s.LocationQuantity, &s.UnitPriceLockedIn, &s.PriceLockedIn,
+		&s.Currency, &s.AutoRenew, &s.CancelAtPeriodEnd,
 		&canceledAt, &cancelReason,
 		&gatewayStr, &gatewaySub, &gatewayCustomer, &paymentLink,
 		&s.CreatedAt, &s.UpdatedAt,
@@ -464,6 +468,7 @@ func scanEvent(row interface{ Scan(...any) error }) (*SubscriptionEvent, error) 
 	err := row.Scan(
 		&e.EventID, &e.SubscriptionID, &e.CompanyID, &eventType,
 		&e.FromStatus, &e.ToStatus, &e.FromPlanCode, &e.ToPlanCode,
+		&e.FromLocationQuantity, &e.ToLocationQuantity,
 		&metaJSON, &actorType, &e.ActorID, &e.CreatedAt,
 	)
 	if err != nil {
@@ -477,7 +482,6 @@ func scanEvent(row interface{ Scan(...any) error }) (*SubscriptionEvent, error) 
 	return &e, nil
 }
 
-// gatewayStr converts a *Gateway to a *string for SQL.
 func gatewayStr(g *Gateway) *string {
 	if g == nil {
 		return nil

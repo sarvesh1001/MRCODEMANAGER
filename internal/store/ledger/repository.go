@@ -89,17 +89,39 @@ func (r *Repository) ValidateActiveGodown(ctx context.Context, q db.DBTX, compan
 	return name, err
 }
 
+func (r *Repository) ValidateActiveCostCenter(ctx context.Context, q db.DBTX, companyID int64, ccID uuid.UUID) error {
+	var ok bool
+	err := q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM cost_centers
+			WHERE company_id = $1 AND id = $2 AND is_active = true
+		)
+	`, companyID, ccID).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrRecipientNotFound
+	}
+	return nil
+}
+
 func (r *Repository) ResolveRecipient(ctx context.Context, q db.DBTX, companyID int64, rType string, rID uuid.UUID) (*RecipientInfo, error) {
 	switch rType {
 	case "person":
 		var info RecipientInfo
 		err := q.QueryRow(ctx, `
-			SELECT name, user_id, cost_center_id FROM persons
-			WHERE company_id = $1 AND id = $2 AND is_active = true
-		`, companyID, rID).Scan(&info.Name, &info.UserID, &info.CostCenterID)
+			SELECT COALESCE(NULLIF(u.full_name, ''), u.username)
+			FROM company_employees ce
+			JOIN company_users u ON u.user_id = ce.user_id
+			WHERE ce.company_id = $1 AND ce.user_id = $2
+			  AND ce.is_active = true AND u.is_active = true
+		`, companyID, rID).Scan(&info.Name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRecipientNotFound
 		}
+		uid := rID
+		info.UserID = &uid
 		return &info, err
 	case "line", "machine", "department", "shift", "office", "maintenance":
 		var info RecipientInfo
@@ -141,20 +163,9 @@ func (r *Repository) ResolveRecipient(ctx context.Context, q db.DBTX, companyID 
 	return &RecipientInfo{}, nil
 }
 
-func (r *Repository) GetPersonIDByUserID(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) (*uuid.UUID, error) {
-	var pid uuid.UUID
-	err := q.QueryRow(ctx, `
-		SELECT id FROM persons
-		WHERE company_id = $1 AND user_id = $2 AND is_active = true
-		LIMIT 1
-	`, companyID, userID).Scan(&pid)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &pid, nil
+func (r *Repository) GetPersonIDByUserID(_ context.Context, _ db.DBTX, _ int64, userID uuid.UUID) (*uuid.UUID, error) {
+	uid := userID
+	return &uid, nil
 }
 
 func (r *Repository) EnsureAndLockBalance(ctx context.Context, tx pgx.Tx, companyID, godownID int64, itemID uuid.UUID) (BalanceSnapshot, error) {
@@ -215,20 +226,20 @@ func (r *Repository) InsertTxn(ctx context.Context, tx pgx.Tx, t StockTransactio
 		INSERT INTO stock_transactions (
 			id, company_id, godown_id, item_id, txn_type, direction,
 			quantity, uom, rate, value,
-			issued_to_type, issued_to_id, issued_to_name,
+			issued_to_type, issued_to_id, issued_to_name, cost_center_id,
 			reason_code, batch_no, reference_no, photo_url, notes,
 			device_timestamp, user_id, device_id, reversal_of
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,
 			$7,$8,$9,$10,
-			$11,$12,$13,
-			$14,$15,$16,$17,$18,
-			$19,$20,$21,$22
+			$11,$12,$13,$14,
+			$15,$16,$17,$18,$19,
+			$20,$21,$22,$23
 		)
 	`,
 		t.ID, t.CompanyID, t.GodownID, t.ItemID, t.TxnType, t.Direction,
 		t.Quantity, t.UOM, t.Rate, t.Value,
-		t.IssuedToType, t.IssuedToID, t.IssuedToName,
+		t.IssuedToType, t.IssuedToID, t.IssuedToName, t.CostCenterID,
 		t.ReasonCode, t.BatchNo, t.ReferenceNo, t.PhotoURL, t.Notes,
 		t.DeviceTimestamp, t.UserID, t.DeviceID, t.ReversalOf,
 	)
@@ -243,12 +254,14 @@ func (r *Repository) GetTxnByID(ctx context.Context, q db.DBTX, companyID int64,
 		SELECT st.id, st.company_id, st.godown_id, cl.name, st.item_id, i.name,
 		       st.txn_type, st.direction, st.quantity, st.uom, st.rate, st.value,
 		       st.issued_to_type, st.issued_to_id, st.issued_to_name,
+		       st.cost_center_id, cc.name,
 		       st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
 		       st.device_timestamp, st.server_timestamp, st.user_id, st.device_id,
 		       st.reversal_of, st.sync_status, st.created_at
 		FROM stock_transactions st
 		JOIN company_locations cl ON cl.id = st.godown_id
 		JOIN items i ON i.id = st.item_id
+		LEFT JOIN cost_centers cc ON cc.id = st.cost_center_id
 		WHERE st.company_id = $1 AND st.id = $2
 	`, companyID, id)
 	return scanTxn(row)
@@ -503,6 +516,7 @@ func (r *Repository) ListLowStock(ctx context.Context, q db.DBTX, companyID int6
 		"i.is_active = true",
 		"cl.company_id = $1",
 		"cl.active = true",
+		"COALESCE(rr.alert_enabled, true) = true",
 		"(rr.id IS NOT NULL OR sb.item_id IS NOT NULL OR cl.is_default = true)",
 		"COALESCE(rr.reorder_point, i.reorder_point) > 0",
 		"COALESCE(sb.qty_on_hand, 0) <= COALESCE(rr.reorder_point, i.reorder_point)",
@@ -619,6 +633,7 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 		FROM stock_transactions st
 		JOIN company_locations cl ON cl.id = st.godown_id
 		JOIN items i ON i.id = st.item_id
+		LEFT JOIN cost_centers cc ON cc.id = st.cost_center_id
 	`
 
 	// Keyset cursor mode: O(1) pagination with zero COUNT(*) and zero OFFSET.
@@ -631,6 +646,7 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 			SELECT st.id, st.company_id, st.godown_id, cl.name, st.item_id, i.name,
 			       st.txn_type, st.direction, st.quantity, st.uom, st.rate, st.value,
 			       st.issued_to_type, st.issued_to_id, st.issued_to_name,
+			       st.cost_center_id, cc.name,
 			       st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
 			       st.device_timestamp, st.server_timestamp, st.user_id, st.device_id,
 			       st.reversal_of, st.sync_status, st.created_at
@@ -678,6 +694,7 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 		SELECT st.id, st.company_id, st.godown_id, cl.name, st.item_id, i.name,
 		       st.txn_type, st.direction, st.quantity, st.uom, st.rate, st.value,
 		       st.issued_to_type, st.issued_to_id, st.issued_to_name,
+		       st.cost_center_id, cc.name,
 		       st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
 		       st.device_timestamp, st.server_timestamp, st.user_id, st.device_id,
 		       st.reversal_of, st.sync_status, st.created_at
@@ -713,6 +730,7 @@ func scanTxn(row interface{ Scan(...any) error }) (*StockTransaction, error) {
 		&t.ID, &t.CompanyID, &t.GodownID, &t.GodownName, &t.ItemID, &t.ItemName,
 		&t.TxnType, &t.Direction, &t.Quantity, &t.UOM, &t.Rate, &t.Value,
 		&t.IssuedToType, &t.IssuedToID, &t.IssuedToName,
+		&t.CostCenterID, &t.CostCenterName,
 		&t.ReasonCode, &t.BatchNo, &t.ReferenceNo, &t.PhotoURL, &t.Notes,
 		&t.DeviceTimestamp, &t.ServerTimestamp, &t.UserID, &t.DeviceID,
 		&t.ReversalOf, &t.SyncStatus, &t.CreatedAt,
@@ -769,4 +787,63 @@ func (r *Repository) GetNetIssuedQty(
 		return 0, fmt.Errorf("get net issued qty: %w", err)
 	}
 	return net, nil
+}
+func (r *Repository) UpdateItemOnReceive(
+	ctx context.Context,
+	tx pgx.Tx,
+	companyID int64,
+	itemID uuid.UUID,
+	lastRate, movingAvg *float64,
+	receivedAt time.Time,
+) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE items
+		SET last_purchase_rate = COALESCE($3, last_purchase_rate),
+		    moving_avg_rate    = COALESCE($4, moving_avg_rate),
+		    last_received_at   = GREATEST(COALESCE(last_received_at, $5), $5),
+		    updated_at         = now()
+		WHERE company_id = $1 AND id = $2
+	`, companyID, itemID, lastRate, movingAvg, receivedAt)
+	return err
+}
+func (r *Repository) LockBalanceForRemoval(ctx context.Context, tx pgx.Tx, companyID, godownID int64, itemID uuid.UUID) (qty float64, exists bool, err error) {
+	err = tx.QueryRow(ctx, `
+        SELECT qty_on_hand
+        FROM stock_balance
+        WHERE company_id = $1 AND godown_id = $2 AND item_id = $3
+        FOR UPDATE
+    `, companyID, godownID, itemID).Scan(&qty)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("lock stock_balance for removal: %w", err)
+	}
+	return qty, true, nil
+}
+
+func (r *Repository) DisableGodownItemAndDeleteZeroBalance(
+	ctx context.Context,
+	tx pgx.Tx,
+	companyID, godownID int64,
+	itemID uuid.UUID,
+	fallbackReorder float64,
+) error {
+	if _, err := tx.Exec(ctx, `
+        DELETE FROM stock_balance
+        WHERE company_id = $1 AND godown_id = $2 AND item_id = $3 AND qty_on_hand = 0
+    `, companyID, godownID, itemID); err != nil {
+		return fmt.Errorf("delete zero stock_balance: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+        INSERT INTO reorder_rules (
+            company_id, item_id, godown_id, reorder_point, alert_enabled
+        ) VALUES ($1, $2, $3, $4, false)
+        ON CONFLICT (company_id, item_id, godown_id) DO UPDATE SET
+            alert_enabled = false,
+            updated_at    = now()
+    `, companyID, itemID, godownID, fallbackReorder); err != nil {
+		return fmt.Errorf("disable godown reorder alert: %w", err)
+	}
+	return nil
 }

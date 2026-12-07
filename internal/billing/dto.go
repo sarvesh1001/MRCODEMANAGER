@@ -14,26 +14,24 @@ type ChangePlanRequest struct {
 	Plan string `json:"plan"`
 }
 
+type UpdateLocationQuantityRequest struct {
+	LocationQuantity int `json:"location_quantity"`
+}
+
 type CancelRequest struct {
-	// Immediate=true cuts access now. Immediate=false keeps access until period_end.
 	Immediate bool   `json:"immediate"`
 	Reason    string `json:"reason,omitempty"`
 }
-
-// RenewRequest has no fields. Payment records are a separate concern (Batch 6).
-// For v1, the caller (admin marking payment received, or a future webhook) is
-// responsible for the payment record; Renew just extends the subscription.
 
 // ============================================================
 // Responses
 // ============================================================
 
-// PlanResponse is the public shape — Razorpay IDs and internal audit fields
-// stripped.
 type PlanResponse struct {
 	Code            string   `json:"code"`
 	Name            string   `json:"name"`
 	Description     *string  `json:"description,omitempty"`
+	PricingModel    string   `json:"pricing_model"`
 	PriceMonthlyINR float64  `json:"price_monthly_inr"`
 	PriceYearlyINR  float64  `json:"price_yearly_inr"`
 	MaxUsers        int      `json:"max_users"`
@@ -54,31 +52,36 @@ type SubscriptionResponse struct {
 	PeriodEnd         time.Time  `json:"period_end"`
 	TrialStart        *time.Time `json:"trial_start,omitempty"`
 	TrialEnd          *time.Time `json:"trial_end,omitempty"`
+	LocationQuantity  int        `json:"location_quantity"`
+	UnitPriceLockedIn float64    `json:"unit_price_locked_in"`
 	PriceLockedIn     float64    `json:"price_locked_in"`
 	Currency          string     `json:"currency"`
-	AutoRenew         bool       `json:"auto_renew"`           // no omitempty
-	CancelAtPeriodEnd bool       `json:"cancel_at_period_end"` // no omitempty
+	AutoRenew         bool       `json:"auto_renew"`
+	CancelAtPeriodEnd bool       `json:"cancel_at_period_end"`
 	CanceledAt        *time.Time `json:"canceled_at,omitempty"`
 	CancelReason      *string    `json:"cancel_reason,omitempty"`
 	Gateway           *string    `json:"gateway,omitempty"`
 	PaymentLink       *string    `json:"payment_link,omitempty"`
 	DaysRemaining     int        `json:"days_remaining"`
-	IsInTrial         bool       `json:"is_in_trial"` // no omitempty
-	IsUsable          bool       `json:"is_usable"`   // no omitempty
+	IsInTrial         bool       `json:"is_in_trial"`
+	IsUsable          bool       `json:"is_usable"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
+
 type EventResponse struct {
-	EventID      uuid.UUID      `json:"event_id"`
-	EventType    string         `json:"event_type"`
-	FromStatus   *string        `json:"from_status,omitempty"`
-	ToStatus     *string        `json:"to_status,omitempty"`
-	FromPlanCode *string        `json:"from_plan_code,omitempty"`
-	ToPlanCode   *string        `json:"to_plan_code,omitempty"`
-	Metadata     map[string]any `json:"metadata,omitempty"`
-	ActorType    string         `json:"actor_type"`
-	ActorID      *uuid.UUID     `json:"actor_id,omitempty"`
-	CreatedAt    time.Time      `json:"created_at"`
+	EventID              uuid.UUID      `json:"event_id"`
+	EventType            string         `json:"event_type"`
+	FromStatus           *string        `json:"from_status,omitempty"`
+	ToStatus             *string        `json:"to_status,omitempty"`
+	FromPlanCode         *string        `json:"from_plan_code,omitempty"`
+	ToPlanCode           *string        `json:"to_plan_code,omitempty"`
+	FromLocationQuantity *int           `json:"from_location_quantity,omitempty"`
+	ToLocationQuantity   *int           `json:"to_location_quantity,omitempty"`
+	Metadata             map[string]any `json:"metadata,omitempty"`
+	ActorType            string         `json:"actor_type"`
+	ActorID              *uuid.UUID     `json:"actor_id,omitempty"`
+	CreatedAt            time.Time      `json:"created_at"`
 }
 
 type ListSubscriptionsResponse struct {
@@ -98,6 +101,7 @@ func ToPlanResponse(p *Plan) PlanResponse {
 		Code:            string(p.Code),
 		Name:            p.Name,
 		Description:     p.Description,
+		PricingModel:    p.PricingModel,
 		PriceMonthlyINR: p.PriceMonthlyINR,
 		PriceYearlyINR:  p.PriceYearlyINR,
 		MaxUsers:        p.MaxUsers,
@@ -125,6 +129,8 @@ func ToSubscriptionResponse(s *Subscription) SubscriptionResponse {
 		PeriodEnd:         s.PeriodEnd,
 		TrialStart:        s.TrialStart,
 		TrialEnd:          s.TrialEnd,
+		LocationQuantity:  s.LocationQuantity,
+		UnitPriceLockedIn: s.UnitPriceLockedIn,
 		PriceLockedIn:     s.PriceLockedIn,
 		Currency:          s.Currency,
 		AutoRenew:         s.AutoRenew,
@@ -143,16 +149,18 @@ func ToSubscriptionResponse(s *Subscription) SubscriptionResponse {
 
 func ToEventResponse(e *SubscriptionEvent) EventResponse {
 	return EventResponse{
-		EventID:      e.EventID,
-		EventType:    string(e.EventType),
-		FromStatus:   e.FromStatus,
-		ToStatus:     e.ToStatus,
-		FromPlanCode: e.FromPlanCode,
-		ToPlanCode:   e.ToPlanCode,
-		Metadata:     e.Metadata,
-		ActorType:    string(e.ActorType),
-		ActorID:      e.ActorID,
-		CreatedAt:    e.CreatedAt,
+		EventID:              e.EventID,
+		EventType:            string(e.EventType),
+		FromStatus:           e.FromStatus,
+		ToStatus:             e.ToStatus,
+		FromPlanCode:         e.FromPlanCode,
+		ToPlanCode:           e.ToPlanCode,
+		FromLocationQuantity: e.FromLocationQuantity,
+		ToLocationQuantity:   e.ToLocationQuantity,
+		Metadata:             e.Metadata,
+		ActorType:            string(e.ActorType),
+		ActorID:              e.ActorID,
+		CreatedAt:            e.CreatedAt,
 	}
 }
 
@@ -426,10 +434,12 @@ func ToRefundResponse(rf *Refund) RefundResponse {
 		CreatedAt:   rf.CreatedAt,
 	}
 }
+
 type StoreCheckoutRequest struct {
-	PlanCode     string `json:"plan_code"`
-	BillingCycle string `json:"billing_cycle"` // monthly | yearly
-	CouponCode   string `json:"coupon_code,omitempty"`
+	PlanCode         string `json:"plan_code"`
+	BillingCycle     string `json:"billing_cycle"` // monthly | yearly
+	LocationQuantity int    `json:"location_quantity,omitempty"`
+	CouponCode       string `json:"coupon_code,omitempty"`
 }
 
 type StoreCheckoutResponse struct {

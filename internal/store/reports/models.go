@@ -359,14 +359,24 @@ type PersonConsumptionRow struct {
 	LastIssuedAt   *time.Time `json:"last_issued_at,omitempty"`
 }
 
+type PersonPeriodRow struct {
+	Period     string  `json:"period"` // YYYY-MM-DD or YYYY-MM
+	IssueCount int     `json:"issue_count"`
+	QtyIssued  float64 `json:"qty_issued"`
+	QtyReturned float64 `json:"qty_returned"`
+	NetQty     float64 `json:"net_qty"`
+	NetValue   float64 `json:"net_value"`
+}
+
 type PersonConsumptionReport struct {
 	Range       DateRange              `json:"range"`
+	Granularity string                 `json:"granularity"`
 	TotalNetQty float64                `json:"total_net_qty"`
 	TotalNetVal float64                `json:"total_net_value"`
 	Pricing     PricingHonesty         `json:"pricing_honesty"`
+	Timeline    []PersonPeriodRow      `json:"timeline"`
 	Items       []PersonConsumptionRow `json:"items"`
 }
-
 // ── Batch Traceability Report (BATCH-112) ────────────────────────────────────
 
 type BatchSummaryRow struct {

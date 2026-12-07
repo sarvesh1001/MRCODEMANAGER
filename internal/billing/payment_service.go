@@ -1,3 +1,4 @@
+
 package billing
 
 import (
@@ -64,9 +65,11 @@ type CreateInvoiceInput struct {
 	PlanCode       *PlanCode
 	BillingCycle   BillingCycle
 	Description    string
+	Quantity       float64 // defaults to 1 if <= 0
+	UnitPrice      float64 // defaults to Subtotal/Quantity if <= 0
 	Subtotal       float64
 	CouponCode     string
-	TaxRate        float64 // e.g. 18.0 for 18% GST; 0 if tax_type == exempt
+	TaxRate        float64
 	TaxType        *TaxType
 	CustomerGSTIN  *string
 	PlaceOfSupply  *string
@@ -99,6 +102,15 @@ func (s *PaymentService) CreateInvoice(
 	}
 	if in.DueDays <= 0 {
 		in.DueDays = 7
+	}
+
+	qty := in.Quantity
+	if qty <= 0 {
+		qty = 1
+	}
+	unitPrice := in.UnitPrice
+	if unitPrice <= 0 {
+		unitPrice = round2(in.Subtotal / qty)
 	}
 
 	var (
@@ -167,8 +179,8 @@ func (s *PaymentService) CreateInvoice(
 				{
 					Description: in.Description,
 					PlanCode:    in.PlanCode,
-					Quantity:    1,
-					UnitPrice:   round2(in.Subtotal),
+					Quantity:    qty,
+					UnitPrice:   round2(unitPrice),
 					Amount:      round2(in.Subtotal),
 					TaxRate:     in.TaxRate,
 					TaxAmount:   taxAmount,
@@ -381,7 +393,7 @@ func (s *PaymentService) RefundPayment(
 }
 
 // ============================================================
-// Razorpay Checkout
+// Razorpay Checkout (Per-Godown Location Pricing)
 // ============================================================
 
 func (s *PaymentService) CreateRazorpayCheckout(
@@ -392,8 +404,11 @@ func (s *PaymentService) CreateRazorpayCheckout(
 	ip, ua string,
 ) (*StoreCheckoutResponse, error) {
 	pc := PlanCode(strings.TrimSpace(req.PlanCode))
-	if pc != PlanStore && pc != PlanStorePro {
-		return nil, apperr.Validation("INVALID_PLAN", "plan_code must be store or store_pro")
+	if pc == "" {
+		pc = PlanStore
+	}
+	if pc != PlanStore {
+		return nil, apperr.Validation("INVALID_PLAN", "plan_code must be store")
 	}
 	cycle := BillingCycle(strings.TrimSpace(req.BillingCycle))
 	if cycle == "" {
@@ -404,30 +419,52 @@ func (s *PaymentService) CreateRazorpayCheckout(
 	}
 
 	var (
-		planName     string
-		monthlyPrice float64
-		yearlyPrice  float64
-		companyUUID  uuid.UUID
+		planName           string
+		pricingModel       string
+		monthlyPrice       float64
+		yearlyPrice        float64
+		companyUUID        uuid.UUID
+		purchasedLocations int
+		activeLocations    int
 	)
 	if err := s.db.DBTX().QueryRow(ctx, `
-		SELECT name, price_monthly_inr, price_yearly_inr
+		SELECT name, pricing_model, price_monthly_inr, price_yearly_inr
 		FROM plans
 		WHERE code = $1 AND is_active = true
-	`, string(pc)).Scan(&planName, &monthlyPrice, &yearlyPrice); err != nil {
+	`, string(pc)).Scan(&planName, &pricingModel, &monthlyPrice, &yearlyPrice); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrPlanNotFound
 		}
 		return nil, err
 	}
 	if err := s.db.DBTX().QueryRow(ctx, `
-		SELECT company_uuid FROM companies WHERE id = $1
-	`, companyID).Scan(&companyUUID); err != nil {
+		SELECT c.company_uuid, c.purchased_locations,
+		       (SELECT COUNT(*)::int FROM company_locations cl WHERE cl.company_id = c.id AND cl.active = true)
+		FROM companies c
+		WHERE c.id = $1
+	`, companyID).Scan(&companyUUID, &purchasedLocations, &activeLocations); err != nil {
 		return nil, ErrCompanyNotFound
 	}
 
-	baseAmount := monthlyPrice
+	locQty := req.LocationQuantity
+	if locQty <= 0 {
+		locQty = purchasedLocations
+		if locQty < 1 {
+			locQty = 1
+		}
+	}
+	if locQty < activeLocations {
+		return nil, apperr.Conflict("ACTIVE_LOCATIONS_EXCEED_QUOTA",
+			fmt.Sprintf("you have %d active godowns; deactivate godowns or choose at least %d godowns", activeLocations, activeLocations))
+	}
+
+	unitPrice := monthlyPrice
 	if cycle == CycleYearly {
-		baseAmount = yearlyPrice
+		unitPrice = yearlyPrice
+	}
+	subtotal := round2(unitPrice)
+	if pricingModel == "per_location" {
+		subtotal = round2(unitPrice * float64(locQty))
 	}
 
 	var subID *uuid.UUID
@@ -437,7 +474,7 @@ func (s *PaymentService) CreateRazorpayCheckout(
 
 	now := time.Now().UTC()
 	pEnd := now.AddDate(0, 0, cycle.Days())
-	desc := fmt.Sprintf("%s (%s)", planName, string(cycle))
+	desc := fmt.Sprintf("%s — %d godown(s) (%s)", planName, locQty, string(cycle))
 	exempt := TaxExempt
 
 	inv, _, err := s.CreateInvoice(ctx, CreateInvoiceInput{
@@ -446,7 +483,9 @@ func (s *PaymentService) CreateRazorpayCheckout(
 		PlanCode:       &pc,
 		BillingCycle:   cycle,
 		Description:    desc,
-		Subtotal:       baseAmount,
+		Quantity:       float64(locQty),
+		UnitPrice:      round2(unitPrice),
+		Subtotal:       subtotal,
 		CouponCode:     strings.TrimSpace(req.CouponCode),
 		TaxRate:        0,
 		TaxType:        &exempt,
@@ -490,11 +529,12 @@ func (s *PaymentService) CreateRazorpayCheckout(
 
 	amountPaise := int64(math.Round(inv.Total * 100))
 	order, err := createRazorpayOrder(ctx, s.rzpKeyID, s.rzpKeySecret, amountPaise, "INR", inv.InvoiceNumber, map[string]string{
-		"company_id":    fmt.Sprintf("%d", companyID),
-		"company_uuid":  companyUUID.String(),
-		"invoice_id":    inv.InvoiceID.String(),
-		"plan_code":     string(pc),
-		"billing_cycle": string(cycle),
+		"company_id":        fmt.Sprintf("%d", companyID),
+		"company_uuid":      companyUUID.String(),
+		"invoice_id":        inv.InvoiceID.String(),
+		"plan_code":         string(pc),
+		"billing_cycle":     string(cycle),
+		"location_quantity": fmt.Sprintf("%d", locQty),
 	})
 	if err != nil {
 		return nil, apperr.Internal(err)
@@ -599,18 +639,9 @@ func (s *PaymentService) VerifyRazorpayPayment(
 }
 
 // ============================================================
-// Subscription activation / renewal / upgrade
+// Subscription activation / renewal / location quantity sync
 // ============================================================
 
-// activateOrExtendSubInTx activates, renews, or upgrades the company's
-// subscription after a successful payment.
-//
-//   - If the company has no active subscription row and the invoice carries a
-//     plan_code, a brand-new active subscription is created (covers
-//     free → paid upgrades and post-cancel / post-expiry reactivation).
-//   - Otherwise the current row is updated in place. If the invoice targets a
-//     different plan/cycle, PlanCode, BillingCycle, DurationDays and
-//     PriceLockedIn are rolled forward so `companies.plan` stays accurate.
 func (s *PaymentService) activateOrExtendSubInTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -621,17 +652,32 @@ func (s *PaymentService) activateOrExtendSubInTx(
 	actorID *uuid.UUID,
 	invoiceID *uuid.UUID,
 ) error {
-	var targetPlan *PlanCode
-	var targetCycle *BillingCycle
+	var (
+		targetPlan      *PlanCode
+		targetCycle     *BillingCycle
+		targetQty       *int
+		targetUnitPrice *float64
+	)
 	if invoiceID != nil {
-		if items, err := s.invRepo.ListItems(ctx, tx, *invoiceID); err == nil && len(items) > 0 && items[0].PlanCode != nil {
-			pc := *items[0].PlanCode
-			targetPlan = &pc
+		if items, err := s.invRepo.ListItems(ctx, tx, *invoiceID); err == nil && len(items) > 0 {
+			if items[0].PlanCode != nil {
+				pc := *items[0].PlanCode
+				targetPlan = &pc
+			}
 			c := CycleMonthly
 			if items[0].PeriodStart != nil && items[0].PeriodEnd != nil && items[0].PeriodEnd.Sub(*items[0].PeriodStart) > 60*24*time.Hour {
 				c = CycleYearly
 			}
 			targetCycle = &c
+
+			q := int(math.Round(items[0].Quantity))
+			if q < 1 {
+				q = 1
+			}
+			targetQty = &q
+
+			up := items[0].UnitPrice
+			targetUnitPrice = &up
 		}
 	}
 
@@ -645,18 +691,29 @@ func (s *PaymentService) activateOrExtendSubInTx(
 		if targetCycle != nil {
 			cycle = *targetCycle
 		}
+		qty := 1
+		if targetQty != nil {
+			qty = *targetQty
+		}
+		unitPrice := round2(amount / float64(qty))
+		if targetUnitPrice != nil && *targetUnitPrice > 0 {
+			unitPrice = *targetUnitPrice
+		}
+
 		newEnd := now.AddDate(0, 0, cycle.Days())
 		created, cErr := s.subRepo.Create(ctx, tx, CreateSubscriptionParams{
-			CompanyID:     companyID,
-			PlanCode:      *targetPlan,
-			Status:        SubActive,
-			BillingCycle:  cycle,
-			DurationDays:  cycle.Days(),
-			PeriodStart:   now,
-			PeriodEnd:     newEnd,
-			PriceLockedIn: amount,
-			Currency:      "INR",
-			AutoRenew:     false,
+			CompanyID:         companyID,
+			PlanCode:          *targetPlan,
+			Status:            SubActive,
+			BillingCycle:      cycle,
+			DurationDays:      cycle.Days(),
+			PeriodStart:       now,
+			PeriodEnd:         newEnd,
+			LocationQuantity:  qty,
+			UnitPriceLockedIn: unitPrice,
+			PriceLockedIn:     amount,
+			Currency:          "INR",
+			AutoRenew:         false,
 		})
 		if cErr != nil {
 			return cErr
@@ -669,18 +726,25 @@ func (s *PaymentService) activateOrExtendSubInTx(
 			Status:             "active",
 			PeriodStart:        &now,
 			PeriodEnd:          &newEnd,
+			PurchasedLocations: &qty,
 		}); sErr != nil {
 			return sErr
 		}
 		return s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
-			SubscriptionID: created.SubscriptionID,
-			CompanyID:      companyID,
-			EventType:      EventPaymentSucceeded,
-			ToStatus:       strPtr(string(SubActive)),
-			ToPlanCode:     strPtr(string(created.PlanCode)),
-			Metadata:       map[string]any{"payment_id": paymentID.String(), "amount": amount},
-			ActorType:      actorType,
-			ActorID:        actorID,
+			SubscriptionID:     created.SubscriptionID,
+			CompanyID:          companyID,
+			EventType:          EventPaymentSucceeded,
+			ToStatus:           strPtr(string(SubActive)),
+			ToPlanCode:         strPtr(string(created.PlanCode)),
+			ToLocationQuantity: &qty,
+			Metadata: map[string]any{
+				"payment_id":        paymentID.String(),
+				"amount":            amount,
+				"location_quantity": qty,
+				"unit_price":        unitPrice,
+			},
+			ActorType: actorType,
+			ActorID:   actorID,
 		})
 	}
 	if err != nil {
@@ -694,6 +758,18 @@ func (s *PaymentService) activateOrExtendSubInTx(
 	effCycle := sub.BillingCycle
 	if targetCycle != nil {
 		effCycle = *targetCycle
+	}
+	oldQty := sub.LocationQuantity
+	if oldQty < 1 {
+		oldQty = 1
+	}
+	effQty := oldQty
+	if targetQty != nil {
+		effQty = *targetQty
+	}
+	effUnitPrice := sub.UnitPriceLockedIn
+	if targetUnitPrice != nil && *targetUnitPrice > 0 {
+		effUnitPrice = *targetUnitPrice
 	}
 
 	var newStart, newEnd time.Time
@@ -720,6 +796,8 @@ func (s *PaymentService) activateOrExtendSubInTx(
 		Status:            &active,
 		PeriodStart:       &newStart,
 		PeriodEnd:         &newEnd,
+		LocationQuantity:  &effQty,
+		UnitPriceLockedIn: &effUnitPrice,
 		PriceLockedIn:     &amount,
 		CancelAtPeriodEnd: &cancelFalse,
 	}); err != nil {
@@ -735,26 +813,57 @@ func (s *PaymentService) activateOrExtendSubInTx(
 		PeriodStart:        &newStart,
 		PeriodEnd:          &newEnd,
 		GracePeriodEndsAt:  nil,
+		PurchasedLocations: &effQty,
 	}); err != nil {
 		return err
 	}
 
-	return s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
-		SubscriptionID: sub.SubscriptionID,
-		CompanyID:      companyID,
-		EventType:      EventPaymentSucceeded,
-		FromStatus:     strPtr(string(sub.Status)),
-		ToStatus:       strPtr(string(SubActive)),
-		FromPlanCode:   strPtr(string(sub.PlanCode)),
-		ToPlanCode:     strPtr(string(effPlan)),
+	if err := s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
+		SubscriptionID:       sub.SubscriptionID,
+		CompanyID:            companyID,
+		EventType:            EventPaymentSucceeded,
+		FromStatus:           strPtr(string(sub.Status)),
+		ToStatus:             strPtr(string(SubActive)),
+		FromPlanCode:         strPtr(string(sub.PlanCode)),
+		ToPlanCode:           strPtr(string(effPlan)),
+		FromLocationQuantity: &oldQty,
+		ToLocationQuantity:   &effQty,
 		Metadata: map[string]any{
-			"payment_id":     paymentID.String(),
-			"amount":         amount,
-			"new_period_end": newEnd,
+			"payment_id":        paymentID.String(),
+			"amount":            amount,
+			"location_quantity": effQty,
+			"unit_price":        effUnitPrice,
+			"new_period_end":    newEnd,
 		},
 		ActorType: actorType,
 		ActorID:   actorID,
-	})
+	}); err != nil {
+		return err
+	}
+
+	if effQty != oldQty {
+		qtyEvt := EventLocationsAdded
+		if effQty < oldQty {
+			qtyEvt = EventLocationsRemoved
+		}
+		return s.subRepo.AppendEvent(ctx, tx, AppendEventParams{
+			SubscriptionID:       sub.SubscriptionID,
+			CompanyID:            companyID,
+			EventType:            qtyEvt,
+			FromStatus:           strPtr(string(sub.Status)),
+			ToStatus:             strPtr(string(SubActive)),
+			FromPlanCode:         strPtr(string(sub.PlanCode)),
+			ToPlanCode:           strPtr(string(effPlan)),
+			FromLocationQuantity: &oldQty,
+			ToLocationQuantity:   &effQty,
+			Metadata: map[string]any{
+				"payment_id": paymentID.String(),
+			},
+			ActorType: actorType,
+			ActorID:   actorID,
+		})
+	}
+	return nil
 }
 
 func round2(v float64) float64 {

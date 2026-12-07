@@ -313,95 +313,56 @@ func (r *RefRepository) UpdateCostCenter(ctx context.Context, q db.DBTX, company
 	return r.GetCostCenterByID(ctx, q, companyID, id)
 }
 
-// ── Persons ──────────────────────────────────────────────────────────────────
+// ── Persons (backed by company_employees) ──────────────────────────────────
 
-func (r *RefRepository) ValidateCompanyEmployee(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) error {
-	var ok bool
-	err := q.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM company_employees ce
-			JOIN company_users u ON u.user_id = ce.user_id
-			WHERE ce.company_id = $1 AND ce.user_id = $2
-			  AND ce.is_active = true AND u.is_active = true
-		)
-	`, companyID, userID).Scan(&ok)
-	if err != nil {
-		return fmt.Errorf("validate company employee: %w", err)
-	}
-	if !ok {
-		return ErrEmployeeNotFound
-	}
-	return nil
-}
-
-func (r *RefRepository) CreatePerson(ctx context.Context, q db.DBTX, companyID int64, req CreatePersonRequest) (*Person, error) {
-	var id uuid.UUID
-	err := q.QueryRow(ctx, `
-		INSERT INTO persons (company_id, name, employee_code, cost_center_id, user_id)
-		VALUES ($1,$2,$3,$4,$5)
-		RETURNING id
-	`, companyID, req.Name, req.EmployeeCode, req.CostCenterID, req.UserID).Scan(&id)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return nil, ErrPersonUserAlreadyLinked
-		}
-		return nil, fmt.Errorf("insert person: %w", err)
-	}
-	return r.GetPersonByID(ctx, q, companyID, id)
-}
-
-func (r *RefRepository) GetPersonByID(ctx context.Context, q db.DBTX, companyID int64, id uuid.UUID) (*Person, error) {
-	var p Person
-	err := q.QueryRow(ctx, `
-		SELECT p.id, p.company_id, p.name, p.employee_code, p.cost_center_id, cc.name,
-		       p.user_id, u.username, p.is_active, p.created_at, p.updated_at
-		FROM persons p
-		LEFT JOIN cost_centers cc ON cc.id = p.cost_center_id
-		LEFT JOIN company_users u ON u.user_id = p.user_id
-		WHERE p.company_id = $1 AND p.id = $2
-	`, companyID, id).Scan(
-		&p.ID, &p.CompanyID, &p.Name, &p.EmployeeCode, &p.CostCenterID, &p.CostCenterName,
-		&p.UserID, &p.Username, &p.IsActive, &p.CreatedAt, &p.UpdatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrPersonNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get person: %w", err)
-	}
-	return &p, nil
-}
-
-func (r *RefRepository) ListPersons(ctx context.Context, q db.DBTX, companyID int64, search string, costCenterID *uuid.UUID, activeOnly bool) ([]*Person, error) {
-	where := []string{"p.company_id = $1"}
+func (r *RefRepository) ListPersonsForGodown(ctx context.Context, q db.DBTX, companyID int64, search string, godownID *int64, activeOnly bool) ([]*Person, error) {
+	where := []string{"ce.company_id = $1"}
 	args := []any{companyID}
 	idx := 2
 	if activeOnly {
-		where = append(where, "p.is_active = true")
+		where = append(where, "ce.is_active = true", "u.is_active = true")
 	}
-	if costCenterID != nil {
-		where = append(where, fmt.Sprintf("p.cost_center_id = $%d", idx))
-		args = append(args, *costCenterID)
+	if godownID != nil && *godownID > 0 {
+		where = append(where, fmt.Sprintf(`(
+			ce.location_access_scope = 'all'
+			OR (ce.location_access_scope = 'primary' AND ce.primary_location_id = $%d)
+			OR (ce.location_access_scope = 'selected' AND EXISTS (
+				SELECT 1 FROM employee_location_access ela
+				WHERE ela.company_id = ce.company_id AND ela.user_id = ce.user_id AND ela.location_id = $%d
+			))
+		)`, idx, idx))
+		args = append(args, *godownID)
 		idx++
 	}
 	if search != "" {
-		where = append(where, fmt.Sprintf("(p.name ILIKE $%d OR COALESCE(p.employee_code,'') ILIKE $%d)", idx, idx))
+		where = append(where, fmt.Sprintf(
+			"(COALESCE(NULLIF(u.full_name,''), u.username) ILIKE $%d OR u.username ILIKE $%d OR COALESCE(ce.employee_code,'') ILIKE $%d)",
+			idx, idx, idx,
+		))
 		args = append(args, "%"+search+"%")
+		idx++
 	}
 
 	rows, err := q.Query(ctx, `
-		SELECT p.id, p.company_id, p.name, p.employee_code, p.cost_center_id, cc.name,
-		       p.user_id, u.username, p.is_active, p.created_at, p.updated_at
-		FROM persons p
-		LEFT JOIN cost_centers cc ON cc.id = p.cost_center_id
-		LEFT JOIN company_users u ON u.user_id = p.user_id
+		SELECT ce.user_id,
+		       ce.company_id,
+		       COALESCE(NULLIF(u.full_name, ''), u.username) AS name,
+		       ce.employee_code,
+		       NULL::uuid AS cost_center_id,
+		       cr.role_name AS role_name,
+		       ce.user_id,
+		       u.username,
+		       (ce.is_active AND u.is_active) AS is_active,
+		       ce.joined_at,
+		       GREATEST(ce.updated_at, u.updated_at)
+		FROM company_employees ce
+		JOIN company_users u ON u.user_id = ce.user_id
+		JOIN company_roles cr ON cr.role_id = ce.role_id
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY p.name ASC
+		ORDER BY CASE WHEN cr.role_name = 'person' THEN 0 ELSE 1 END, name ASC
 	`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list persons: %w", err)
+		return nil, fmt.Errorf("list team persons: %w", err)
 	}
 	defer rows.Close()
 
@@ -412,36 +373,13 @@ func (r *RefRepository) ListPersons(ctx context.Context, q db.DBTX, companyID in
 			&p.ID, &p.CompanyID, &p.Name, &p.EmployeeCode, &p.CostCenterID, &p.CostCenterName,
 			&p.UserID, &p.Username, &p.IsActive, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
-			return nil, fmt.Errorf("scan person: %w", err)
+			return nil, fmt.Errorf("scan team person: %w", err)
 		}
 		out = append(out, &p)
 	}
 	return out, rows.Err()
 }
 
-func (r *RefRepository) UpdatePerson(ctx context.Context, q db.DBTX, companyID int64, id uuid.UUID, req UpdatePersonRequest) (*Person, error) {
-	tag, err := q.Exec(ctx, `
-		UPDATE persons SET
-			name           = COALESCE($3, name),
-			employee_code  = COALESCE($4, employee_code),
-			cost_center_id = COALESCE($5, cost_center_id),
-			user_id        = CASE WHEN $6 THEN NULL ELSE COALESCE($7, user_id) END,
-			is_active      = COALESCE($8, is_active),
-			updated_at     = now()
-		WHERE company_id = $1 AND id = $2
-	`, companyID, id, req.Name, req.EmployeeCode, req.CostCenterID, req.ClearUserID, req.UserID, req.IsActive)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return nil, ErrPersonUserAlreadyLinked
-		}
-		return nil, fmt.Errorf("update person: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrPersonNotFound
-	}
-	return r.GetPersonByID(ctx, q, companyID, id)
-}
 func (r *RefRepository) ListVendorItems(ctx context.Context, q db.DBTX, companyID int64, vendorID uuid.UUID) ([]*ItemVendor, error) {
 	rows, err := q.Query(ctx, `
 		SELECT iv.item_id, i.name, i.base_uom, iv.vendor_id, v.name, iv.last_rate, iv.last_purchase_at,

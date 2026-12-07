@@ -239,89 +239,8 @@ func (s *RefService) UpdateCostCenter(ctx context.Context, id uuid.UUID, req Upd
 	return after, err
 }
 
-func (s *RefService) ListPersons(ctx context.Context, companyID int64, search string, costCenterID *uuid.UUID, activeOnly bool) ([]*Person, error) {
-	return s.repo.ListPersons(ctx, s.db.DBTX(), companyID, strings.TrimSpace(search), costCenterID, activeOnly)
-}
-
-func (s *RefService) CreatePerson(ctx context.Context, req CreatePersonRequest, actor auth.Actor, ip, ua string) (*Person, error) {
-	req.Name = strings.TrimSpace(req.Name)
-	if len(req.Name) < 1 || len(req.Name) > 255 {
-		return nil, apperr.Validation("INVALID_NAME", "person name must be 1-255 characters")
-	}
-	if req.UserID != nil && *req.UserID == uuid.Nil {
-		return nil, apperr.Validation("INVALID_USER_ID", "user_id must be a valid UUID")
-	}
-
-	var out *Person
-	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
-		if req.CostCenterID != nil {
-			if _, err := s.repo.GetCostCenterByID(ctx, tx, actor.CompanyID, *req.CostCenterID); err != nil {
-				return err
-			}
-		}
-		if req.UserID != nil {
-			if err := s.repo.ValidateCompanyEmployee(ctx, tx, actor.CompanyID, *req.UserID); err != nil {
-				return err
-			}
-		}
-		var err error
-		out, err = s.repo.CreatePerson(ctx, tx, actor.CompanyID, req)
-		if err != nil {
-			return err
-		}
-		return s.audit.Log(ctx, tx, audit.Entry{
-			Action: "person.create", EntityType: "person", EntityID: out.ID.String(),
-			CompanyID: &actor.CompanyID, Actor: actor, After: audit.JSONOf(out), IPAddress: ip, UserAgent: ua,
-		})
-	})
-	return out, err
-}
-
-func (s *RefService) UpdatePerson(ctx context.Context, id uuid.UUID, req UpdatePersonRequest, actor auth.Actor, ip, ua string) (*Person, error) {
-	if req.Name == nil && req.EmployeeCode == nil && req.CostCenterID == nil &&
-		req.UserID == nil && !req.ClearUserID && req.IsActive == nil {
-		return nil, ErrNoFieldsToUpdate
-	}
-	if req.Name != nil {
-		n := strings.TrimSpace(*req.Name)
-		if len(n) < 1 || len(n) > 255 {
-			return nil, apperr.Validation("INVALID_NAME", "person name must be 1-255 characters")
-		}
-		req.Name = &n
-	}
-	if req.ClearUserID {
-		req.UserID = nil
-	} else if req.UserID != nil && *req.UserID == uuid.Nil {
-		return nil, apperr.Validation("INVALID_USER_ID", "user_id must be a valid UUID")
-	}
-
-	var after *Person
-	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
-		before, err := s.repo.GetPersonByID(ctx, tx, actor.CompanyID, id)
-		if err != nil {
-			return err
-		}
-		if req.CostCenterID != nil {
-			if _, err := s.repo.GetCostCenterByID(ctx, tx, actor.CompanyID, *req.CostCenterID); err != nil {
-				return err
-			}
-		}
-		if req.UserID != nil {
-			if err := s.repo.ValidateCompanyEmployee(ctx, tx, actor.CompanyID, *req.UserID); err != nil {
-				return err
-			}
-		}
-		after, err = s.repo.UpdatePerson(ctx, tx, actor.CompanyID, id, req)
-		if err != nil {
-			return err
-		}
-		return s.audit.Log(ctx, tx, audit.Entry{
-			Action: "person.update", EntityType: "person", EntityID: id.String(),
-			CompanyID: &actor.CompanyID, Actor: actor, Before: audit.JSONOf(before), After: audit.JSONOf(after),
-			IPAddress: ip, UserAgent: ua,
-		})
-	})
-	return after, err
+func (s *RefService) ListPersons(ctx context.Context, companyID int64, search string, godownID *int64, activeOnly bool) ([]*Person, error) {
+	return s.repo.ListPersonsForGodown(ctx, s.db.DBTX(), companyID, strings.TrimSpace(search), godownID, activeOnly)
 }
 
 func isValidItemClass(s string) bool {
@@ -347,6 +266,7 @@ func isValidCostCenterType(s string) bool {
 	}
 	return false
 }
+
 func (s *RefService) ListVendorItems(ctx context.Context, companyID int64, vendorID uuid.UUID) ([]*ItemVendor, error) {
 	if _, err := s.repo.GetVendorByID(ctx, s.db.DBTX(), companyID, vendorID); err != nil {
 		return nil, err

@@ -86,6 +86,9 @@ func NewClient(ctx context.Context, cfg config.DBConfig, log *slog.Logger) (*Cli
 
 	// PgBouncer supports application_name (special-cased by the driver).
 	pgxCfg.ConnConfig.RuntimeParams["application_name"] = "mr-store-api"
+	// PgBouncer transaction pooling: avoid named server-side prepared statements
+	// while keeping 1-roundtrip binary protocol execution.
+	pgxCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 
 	pool, err := pgxpool.NewWithConfig(ctx, pgxCfg)
 	if err != nil {
@@ -127,6 +130,7 @@ func NewClient(ctx context.Context, cfg config.DBConfig, log *slog.Logger) (*Cli
 		// Distinct application_name so replica-side pg_stat_activity
 		// clearly separates read traffic from write traffic.
 		readPgxCfg.ConnConfig.RuntimeParams["application_name"] = "mr-store-api-read"
+		readPgxCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 
 		readPool, err = pgxpool.NewWithConfig(ctx, readPgxCfg)
 		if err != nil {

@@ -258,7 +258,9 @@ func (h *Handler) ByPerson(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rpt, err := h.svc.ByPersonReport(
-		r.Context(), actor, h.godownFilter(r),
+		r.Context(), actor,
+		h.QueryString(r, "granularity", "daily"),
+		h.godownFilter(r),
 		h.QueryUUIDPtr(r, "person_id"),
 		h.QueryUUIDPtr(r, "cost_center_id"),
 		h.QueryUUIDPtr(r, "item_id"),

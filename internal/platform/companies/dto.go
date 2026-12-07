@@ -29,6 +29,7 @@ type CreateOwnerRequest struct {
 	Phone    string `json:"phone"`
 	Password string `json:"password,omitempty"`
 }
+
 type CreateLocationRequest struct {
 	Name       string  `json:"name"`
 	BranchCode *string `json:"branch_code,omitempty"`
@@ -101,6 +102,7 @@ type LocationResponse struct {
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
+
 type ListFilter struct {
 	Status *string
 	Plan   *string
@@ -182,6 +184,7 @@ type UsageResponse struct {
 	Locations int64 `json:"locations"`
 	Items     int64 `json:"items"`
 }
+
 type ResetOwnerPasswordRequest struct {
 	NewPassword        string `json:"new_password"`
 	MustChangePassword *bool  `json:"must_change_password,omitempty"`
@@ -195,4 +198,23 @@ type UpdateLimitsRequest struct {
 	ClearLocationsOverride bool   `json:"clear_locations_override,omitempty"`
 	ClearItemsOverride     bool   `json:"clear_items_override,omitempty"`
 	Reason                 string `json:"reason,omitempty"`
+}
+
+// ─── Company Users ───────────────────────────────────────────
+
+type CompanyUserResponse struct {
+	UserID    uuid.UUID  `json:"user_id"`
+	Username  string     `json:"username"`
+	FullName  string     `json:"full_name"`
+	Phone     string     `json:"phone"`
+	RoleName  string     `json:"role_name"`
+	IsActive  bool       `json:"is_active"`
+	LastLogin *time.Time `json:"last_login,omitempty"`
+	JoinedAt  time.Time  `json:"joined_at"`
+}
+
+type UpdateCompanyUserRequest struct {
+	Username *string `json:"username,omitempty"`
+	FullName *string `json:"full_name,omitempty"`
+	Phone    *string `json:"phone,omitempty"`
 }

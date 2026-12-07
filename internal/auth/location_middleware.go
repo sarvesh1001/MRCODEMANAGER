@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,13 @@ const (
 	AccessLevelView      = "view"
 	AccessLevelManage    = "manage"
 )
+
+// locationCacheTTL bounds how long a location-status / employee-access change
+// can take to propagate on a single replica. 30 s keeps the middleware
+// off the DB in the common case while still letting admin-side revocation
+// take effect promptly (see also DBStoreLocationChecker's Invalidate helpers
+// if/when those need to be wired up).
+const locationCacheTTL = 30 * time.Second
 
 type LocationContext struct {
 	Mode        string // "all" | "location"
@@ -44,23 +52,63 @@ type LocationAccessChecker interface {
 	GetEmployeeLocationAccessLevel(ctx context.Context, companyID int64, userID uuid.UUID, locationID int64) (string, bool, error)
 }
 
+type companyLocationKey struct {
+	companyID  int64
+	locationID int64
+}
+
+type employeeLocationKey struct {
+	companyID  int64
+	userID     uuid.UUID
+	locationID int64
+}
+
+type employeeLocationAccessEntry struct {
+	level string
+	found bool
+}
+
+func hashCompanyLocationKey(k companyLocationKey) uint64 {
+	return hashInt64(k.companyID) ^ (hashInt64(k.locationID) * 0x9e3779b97f4a7c15)
+}
+
+func hashEmployeeLocationKey(k employeeLocationKey) uint64 {
+	return hashInt64(k.companyID) ^ hashUUID(k.userID) ^ (hashInt64(k.locationID) * 0x9e3779b97f4a7c15)
+}
+
 type DBStoreLocationChecker struct {
-	db *db.Client
+	db          *db.Client
+	activeCache *ttlCache[companyLocationKey, bool]
+	accessCache *ttlCache[employeeLocationKey, employeeLocationAccessEntry]
 }
 
 func NewDBStoreLocationChecker(dbClient *db.Client) *DBStoreLocationChecker {
-	return &DBStoreLocationChecker{db: dbClient}
+	return &DBStoreLocationChecker{
+		db:          dbClient,
+		activeCache: newTTLCache[companyLocationKey, bool](locationCacheTTL, hashCompanyLocationKey),
+		accessCache: newTTLCache[employeeLocationKey, employeeLocationAccessEntry](locationCacheTTL, hashEmployeeLocationKey),
+	}
 }
 
 func (c *DBStoreLocationChecker) IsLocationActiveInCompany(ctx context.Context, companyID, locationID int64) (bool, error) {
+	key := companyLocationKey{companyID: companyID, locationID: locationID}
+	if ok, hit := c.activeCache.get(key); hit {
+		return ok, nil
+	}
+
 	var ok bool
-	err := c.db.DBTX().QueryRow(ctx, `
+	err := c.db.ReadDBTX().QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM company_locations
 			WHERE id = $1 AND company_id = $2 AND active = true
 		)
 	`, locationID, companyID).Scan(&ok)
-	return ok, err
+	if err != nil {
+		return false, err
+	}
+
+	c.activeCache.set(key, ok)
+	return ok, nil
 }
 
 func (c *DBStoreLocationChecker) GetEmployeeLocationAccessLevel(
@@ -69,18 +117,26 @@ func (c *DBStoreLocationChecker) GetEmployeeLocationAccessLevel(
 	userID uuid.UUID,
 	locationID int64,
 ) (string, bool, error) {
+	key := employeeLocationKey{companyID: companyID, userID: userID, locationID: locationID}
+	if ent, hit := c.accessCache.get(key); hit {
+		return ent.level, ent.found, nil
+	}
+
 	var level string
-	err := c.db.DBTX().QueryRow(ctx, `
+	err := c.db.ReadDBTX().QueryRow(ctx, `
 		SELECT access_level
 		FROM employee_location_access
 		WHERE company_id = $1 AND user_id = $2 AND location_id = $3
 	`, companyID, userID, locationID).Scan(&level)
 	if errors.Is(err, pgx.ErrNoRows) {
+		c.accessCache.set(key, employeeLocationAccessEntry{level: "", found: false})
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
+
+	c.accessCache.set(key, employeeLocationAccessEntry{level: level, found: true})
 	return level, true, nil
 }
 

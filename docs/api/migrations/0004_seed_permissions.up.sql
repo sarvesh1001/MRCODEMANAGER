@@ -70,3 +70,5 @@ VALUES
 ('store.settings.view',           'View company settings',         'settings',     'store',    'company',  'basic', 52),
 ('store.settings.manage',         'Manage company settings',       'settings',     'store',    'company',  'basic', 53)
 ON CONFLICT (permission_name) DO NOTHING;
+
+

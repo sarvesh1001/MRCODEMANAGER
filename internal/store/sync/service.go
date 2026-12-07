@@ -58,9 +58,6 @@ func (s *Service) SetWakeup(fn func()) {
 	s.wakeupFn = fn
 }
 
-// GetSnapshot returns full bootstrap data (or delta changes since updatedAfter)
-// so the mobile app can run 100% offline in a factory with zero signal.
-
 // EnqueueBatch durably persists up to 100 offline operations in a single fast DB tx
 // and wakes up the background worker pool.
 func (s *Service) EnqueueBatch(ctx context.Context, godownID int64, req BatchRequest, actor auth.Actor) (*BatchAcceptedResponse, error) {
@@ -145,8 +142,6 @@ func (s *Service) ListBatches(ctx context.Context, actor auth.Actor, status stri
 	return s.repo.ListBatches(ctx, s.db.DBTX(), actor.CompanyID, userPtr, strings.TrimSpace(status), limit, offset)
 }
 
-// ProcessClaimedBatch executes all pending items inside a claimed batch in strict
-// (device_timestamp, seq) order.
 // GetSnapshot returns full bootstrap data (or delta changes since updatedAfter)
 // so the mobile app can run 100% offline in a factory with zero signal.
 //
@@ -238,6 +233,15 @@ func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 
 	// Reconstruct fresh actor from DB so deactivated users/revoked permissions cannot execute stale queued ops.
 	actor, actorErr := s.buildFreshActor(ctx, cb.CompanyID, cb.UserID, cb.DeviceID)
+	if actorErr == nil && len(items) > 0 {
+		hasAccess, accErr := s.repo.HasManageAccessOnGodown(
+			ctx, s.db.DBTX(), cb.CompanyID, cb.UserID,
+			actor.LocationScope, actor.PrimaryLocationID, cb.GodownID,
+		)
+		if accErr != nil || !hasAccess {
+			actorErr = apperr.Forbidden("LOCATION_ACCESS_DENIED", "user no longer has manage access to this godown")
+		}
+	}
 
 	for idx, item := range items {
 		if idx > 0 && idx%15 == 0 {
@@ -247,17 +251,6 @@ func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 		if actorErr != nil {
 			code := apperr.CodeOf(actorErr)
 			msg := apperr.MessageOf(actorErr)
-			_ = s.repo.MarkBatchItemResult(ctx, s.db.DBTX(), item.ID, ItemRejected, nil, &code, &msg)
-			continue
-		}
-
-		hasAccess, accErr := s.repo.HasManageAccessOnGodown(
-			ctx, s.db.DBTX(), cb.CompanyID, cb.UserID,
-			actor.LocationScope, actor.PrimaryLocationID, cb.GodownID,
-		)
-		if accErr != nil || !hasAccess {
-			code := "LOCATION_ACCESS_DENIED"
-			msg := "user no longer has manage access to this godown"
 			_ = s.repo.MarkBatchItemResult(ctx, s.db.DBTX(), item.ID, ItemRejected, nil, &code, &msg)
 			continue
 		}
@@ -299,6 +292,7 @@ func (s *Service) ProcessClaimedBatch(ctx context.Context, cb *ClaimedBatch) {
 		})
 	}
 }
+
 func (s *Service) buildFreshActor(ctx context.Context, companyID int64, userID uuid.UUID, deviceID string) (auth.Actor, error) {
 	m, err := s.deviceRepo.LoadCompanyMembershipByID(ctx, s.db.DBTX(), userID, companyID)
 	if err != nil {
@@ -328,11 +322,6 @@ func (s *Service) executeSingleOp(ctx context.Context, godownID int64, item *Syn
 
 	switch item.OpType {
 	case OpStockOpening, OpStockReceive:
-		if existingID, ok, err := s.repo.FindExistingStockTxn(ctx, s.db.DBTX(), actor.CompanyID, item.ClientTxnID); err != nil {
-			return ItemRejected, nil, err
-		} else if ok {
-			return ItemDuplicate, existingID, nil
-		}
 		var req ledger.ReceiveRequest
 		if err := json.Unmarshal(item.Payload, &req); err != nil {
 			return ItemRejected, nil, apperr.Validation("INVALID_PAYLOAD", "invalid receive payload")
@@ -342,23 +331,24 @@ func (s *Service) executeSingleOp(ctx context.Context, godownID int64, item *Syn
 		req.ClientTxnID = &cid
 		req.DeviceTimestamp = &ts
 
-		var out *ledger.StockTransaction
+		var (
+			out    *ledger.StockTransaction
+			wasDup bool
+		)
 		if item.OpType == OpStockOpening {
-			out, err = s.ledgerSvc.Opening(ctx, godownID, req, actor)
+			out, wasDup, err = s.ledgerSvc.OpeningWithStatus(ctx, godownID, req, actor)
 		} else {
-			out, err = s.ledgerSvc.Receive(ctx, godownID, req, actor)
+			out, wasDup, err = s.ledgerSvc.ReceiveWithStatus(ctx, godownID, req, actor)
 		}
 		if err != nil {
 			return ItemRejected, nil, err
 		}
+		if wasDup {
+			return ItemDuplicate, &out.ID, nil
+		}
 		return ItemSynced, &out.ID, nil
 
 	case OpStockIssue:
-		if existingID, ok, err := s.repo.FindExistingStockTxn(ctx, s.db.DBTX(), actor.CompanyID, item.ClientTxnID); err != nil {
-			return ItemRejected, nil, err
-		} else if ok {
-			return ItemDuplicate, existingID, nil
-		}
 		var req ledger.IssueRequest
 		if err := json.Unmarshal(item.Payload, &req); err != nil {
 			return ItemRejected, nil, apperr.Validation("INVALID_PAYLOAD", "invalid issue payload")
@@ -368,18 +358,16 @@ func (s *Service) executeSingleOp(ctx context.Context, godownID int64, item *Syn
 		req.ClientTxnID = &cid
 		req.DeviceTimestamp = &ts
 
-		out, err := s.ledgerSvc.Issue(ctx, godownID, req, actor)
+		out, wasDup, err := s.ledgerSvc.IssueWithStatus(ctx, godownID, req, actor)
 		if err != nil {
 			return ItemRejected, nil, err
+		}
+		if wasDup {
+			return ItemDuplicate, &out.ID, nil
 		}
 		return ItemSynced, &out.ID, nil
 
 	case OpStockReturn:
-		if existingID, ok, err := s.repo.FindExistingStockTxn(ctx, s.db.DBTX(), actor.CompanyID, item.ClientTxnID); err != nil {
-			return ItemRejected, nil, err
-		} else if ok {
-			return ItemDuplicate, existingID, nil
-		}
 		var req ledger.ReturnRequest
 		if err := json.Unmarshal(item.Payload, &req); err != nil {
 			return ItemRejected, nil, apperr.Validation("INVALID_PAYLOAD", "invalid return payload")
@@ -389,18 +377,16 @@ func (s *Service) executeSingleOp(ctx context.Context, godownID int64, item *Syn
 		req.ClientTxnID = &cid
 		req.DeviceTimestamp = &ts
 
-		out, err := s.ledgerSvc.Return(ctx, godownID, req, actor)
+		out, wasDup, err := s.ledgerSvc.ReturnWithStatus(ctx, godownID, req, actor)
 		if err != nil {
 			return ItemRejected, nil, err
+		}
+		if wasDup {
+			return ItemDuplicate, &out.ID, nil
 		}
 		return ItemSynced, &out.ID, nil
 
 	case OpStockAdjust:
-		if existingID, ok, err := s.repo.FindExistingStockTxn(ctx, s.db.DBTX(), actor.CompanyID, item.ClientTxnID); err != nil {
-			return ItemRejected, nil, err
-		} else if ok {
-			return ItemDuplicate, existingID, nil
-		}
 		var req ledger.AdjustRequest
 		if err := json.Unmarshal(item.Payload, &req); err != nil {
 			return ItemRejected, nil, apperr.Validation("INVALID_PAYLOAD", "invalid adjust payload")
@@ -410,9 +396,12 @@ func (s *Service) executeSingleOp(ctx context.Context, godownID int64, item *Syn
 		req.ClientTxnID = &cid
 		req.DeviceTimestamp = &ts
 
-		out, err := s.ledgerSvc.Adjust(ctx, godownID, req, actor, "", "offline-sync")
+		out, wasDup, err := s.ledgerSvc.AdjustWithStatus(ctx, godownID, req, actor, "", "offline-sync")
 		if err != nil {
 			return ItemRejected, nil, err
+		}
+		if wasDup {
+			return ItemDuplicate, &out.ID, nil
 		}
 		return ItemSynced, &out.ID, nil
 

@@ -548,9 +548,14 @@ func (s *Service) ApprovalsReport(ctx context.Context, companyID int64, godownID
 }
 
 // Person Consumption Report
-func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID *int64, personID, costCenterID, itemID *uuid.UUID, fromStr, toStr string) (*PersonConsumptionReport, error) {
+func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, granularity string, godownID *int64, personID, costCenterID, itemID *uuid.UUID, fromStr, toStr string) (*PersonConsumptionReport, error) {
 	ctx, cancel := s.readCtx(ctx)
 	defer cancel()
+
+	gran := strings.ToLower(strings.TrimSpace(granularity))
+	if gran != "monthly" {
+		gran = "daily"
+	}
 
 	if !actor.Mask.Has(auth.PermStoreConsumptionViewAll) {
 		pid, err := s.repo.GetPersonIDByUserID(ctx, s.db.ReadDBTX(), actor.CompanyID, actor.UserID)
@@ -563,8 +568,10 @@ func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID
 				return nil, err
 			}
 			return &PersonConsumptionReport{
-				Range: rng.dr,
-				Items: []PersonConsumptionRow{},
+				Range:       rng.dr,
+				Granularity: gran,
+				Timeline:    []PersonPeriodRow{},
+				Items:       []PersonConsumptionRow{},
 			}, nil
 		}
 		personID = pid
@@ -578,8 +585,12 @@ func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID
 	if err != nil {
 		return nil, err
 	}
+	timeline, err := s.repo.QueryByPersonTimeline(ctx, s.db.ReadDBTX(), actor.CompanyID, gran, rng.dr.Timezone, godownID, personID, itemID, rng.fromUTC, rng.toExclusiveUTC)
+	if err != nil {
+		return nil, err
+	}
 
-	rpt := &PersonConsumptionReport{Range: rng.dr, Items: items}
+	rpt := &PersonConsumptionReport{Range: rng.dr, Granularity: gran, Timeline: timeline, Items: items}
 	var unpricedQty float64
 	unpricedItems := map[uuid.UUID]bool{}
 	for _, it := range items {
@@ -595,7 +606,6 @@ func (s *Service) ByPersonReport(ctx context.Context, actor auth.Actor, godownID
 	rpt.Pricing = buildPricingHonesty(math.Max(0, rpt.TotalNetQty), unpricedQty, len(unpricedItems))
 	return rpt, nil
 }
-
 // Batch Traceability Report (BATCH-112)
 func (s *Service) ByBatchReport(ctx context.Context, companyID int64, godownID *int64, itemID *uuid.UUID, batchNo, fromStr, toStr string) (*BatchTraceReport, error) {
 	ctx, cancel := s.readCtx(ctx)

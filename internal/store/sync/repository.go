@@ -202,17 +202,24 @@ func (r *Repository) ListSnapshotCostCenters(ctx context.Context, q db.DBTX, com
 }
 
 func (r *Repository) ListSnapshotPersons(ctx context.Context, q db.DBTX, companyID int64, updatedAfter *time.Time) ([]SnapshotPerson, error) {
-	where := []string{"company_id = $1"}
+	where := []string{"ce.company_id = $1"}
 	args := []any{companyID}
 	if updatedAfter != nil {
-		where = append(where, "updated_at >= $2")
+		where = append(where, "GREATEST(ce.updated_at, u.updated_at) >= $2")
 		args = append(args, *updatedAfter)
 	} else {
-		where = append(where, "is_active = true")
+		where = append(where, "ce.is_active = true", "u.is_active = true")
 	}
 	rows, err := q.Query(ctx, `
-		SELECT id, name, employee_code, cost_center_id, user_id, is_active, updated_at
-		FROM persons
+		SELECT ce.user_id,
+		       COALESCE(NULLIF(u.full_name, ''), u.username) AS name,
+		       ce.employee_code,
+		       NULL::uuid AS cost_center_id,
+		       ce.user_id,
+		       (ce.is_active AND u.is_active) AS is_active,
+		       GREATEST(ce.updated_at, u.updated_at) AS updated_at
+		FROM company_employees ce
+		JOIN company_users u ON u.user_id = ce.user_id
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY name ASC
 	`, args...)
@@ -230,7 +237,6 @@ func (r *Repository) ListSnapshotPersons(ctx context.Context, q db.DBTX, company
 	}
 	return out, rows.Err()
 }
-
 func (r *Repository) ListSnapshotItems(ctx context.Context, q db.DBTX, companyID int64, updatedAfter *time.Time) ([]SnapshotItem, error) {
 	where := []string{"company_id = $1"}
 	args := []any{companyID}

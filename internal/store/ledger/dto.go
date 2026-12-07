@@ -26,12 +26,14 @@ type IssueRequest struct {
 	UOM             string     `json:"uom,omitempty"`  // accepts base_uom or issue_uom
 	IssuedToType    string     `json:"issued_to_type"` // person|line|machine|department|shift|...
 	IssuedToID      *uuid.UUID `json:"issued_to_id,omitempty"`
-	IssuedToName    *string    `json:"issued_to_name,omitempty"`
 	BatchNo         *string    `json:"batch_no,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	PhotoURL        *string    `json:"photo_url,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
+	IssuedToName    *string    `json:"issued_to_name,omitempty"`
+	CostCenterID    *uuid.UUID `json:"cost_center_id,omitempty"`
+
 }
 
 type ReturnRequest struct {
@@ -47,6 +49,8 @@ type ReturnRequest struct {
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
+	CostCenterID    *uuid.UUID `json:"cost_center_id,omitempty"`
+
 }
 
 type AdjustRequest struct {

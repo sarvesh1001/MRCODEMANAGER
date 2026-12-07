@@ -51,3 +51,14 @@ type CreateLocationRequest struct {
 	State      *string `json:"state,omitempty"`
 	Pincode    *string `json:"pincode,omitempty"`
 }
+type UpdateLocationRequest struct {
+	Name       *string `json:"name,omitempty"`
+	BranchCode *string `json:"branch_code,omitempty"`
+	Code       *string `json:"code,omitempty"`
+	Type       *string `json:"type,omitempty"`
+	Address    *string `json:"address,omitempty"`
+	City       *string `json:"city,omitempty"`
+	State      *string `json:"state,omitempty"`
+	Pincode    *string `json:"pincode,omitempty"`
+	Active     *bool   `json:"active,omitempty"`
+}

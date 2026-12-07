@@ -20,6 +20,8 @@ func RegisterRoutes(r chi.Router, h *Handler, locChecker auth.LocationAccessChec
 			Put("/reorder-rules", h.UpsertReorderRule)
 		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
 			Get("/transactions", h.ListTransactions)
+		r.With(auth.RequireAnyPermission(auth.PermStoreReorderManage, auth.PermStoreAdjustmentCreate)).
+			Delete("/balance/{id}", h.RemoveGodownItem)
 
 		r.With(auth.RequireAnyPermission(auth.PermStoreAdjustmentCreate, auth.PermStoreReceiveCreate)).
 			Post("/opening", h.Opening)

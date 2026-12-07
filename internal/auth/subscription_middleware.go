@@ -12,6 +12,12 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 )
 
+// subscriptionCacheTTL bounds how long a stale "active" verdict can keep
+// writes flowing after a downgrade. Short enough that billing/suspension
+// changes take effect quickly, long enough to remove the per-request SELECT
+// from the hot path.
+const subscriptionCacheTTL = 15 * time.Second
+
 type CompanySubscriptionState struct {
 	Status            string
 	CurrentPeriodEnd  *time.Time
@@ -23,17 +29,32 @@ type CompanySubscriptionChecker interface {
 }
 
 type DBSubscriptionChecker struct {
-	db *db.Client
+	db    *db.Client
+	cache *ttlCache[int64, CompanySubscriptionState]
 }
 
 func NewDBSubscriptionChecker(dbClient *db.Client) *DBSubscriptionChecker {
-	return &DBSubscriptionChecker{db: dbClient}
+	return &DBSubscriptionChecker{
+		db:    dbClient,
+		cache: newTTLCache[int64, CompanySubscriptionState](subscriptionCacheTTL, hashInt64),
+	}
+}
+
+// Invalidate drops the cached state for a company. Call this from any code
+// path that mutates companies.status / current_period_end / grace_period_ends_at.
+func (c *DBSubscriptionChecker) Invalidate(companyID int64) {
+	c.cache.delete(companyID)
 }
 
 func (c *DBSubscriptionChecker) GetCompanySubscriptionState(ctx context.Context, companyID int64) (*CompanySubscriptionState, error) {
+	if cached, ok := c.cache.get(companyID); ok {
+		st := cached
+		return &st, nil
+	}
+
 	var st CompanySubscriptionState
-	err := c.db.DBTX().QueryRow(ctx, `
-		SELECT status, current_period_end, grace_period_ends_at
+	err := c.db.ReadDBTX().QueryRow(ctx, `
+		SELECT status, COALESCE(current_period_end, trial_ends_at), grace_period_ends_at
 		FROM companies
 		WHERE id = $1
 	`, companyID).Scan(&st.Status, &st.CurrentPeriodEnd, &st.GracePeriodEndsAt)
@@ -43,6 +64,8 @@ func (c *DBSubscriptionChecker) GetCompanySubscriptionState(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+
+	c.cache.set(companyID, st)
 	return &st, nil
 }
 

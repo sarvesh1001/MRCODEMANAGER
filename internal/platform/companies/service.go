@@ -14,7 +14,7 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 	"github.com/bhavikachhabra/mr-store-manager/internal/audit"
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
-	"github.com/bhavikachhabra/mr-store-manager/internal/billing" // NEW
+	"github.com/bhavikachhabra/mr-store-manager/internal/billing"
 	"github.com/bhavikachhabra/mr-store-manager/internal/crypto"
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 	"github.com/bhavikachhabra/mr-store-manager/internal/idempotency"
@@ -26,7 +26,7 @@ type Service struct {
 	repo       *Repository
 	audit      *audit.Service
 	crypto     *crypto.Manager
-	billingSvc *billing.Service // NEW
+	billingSvc *billing.Service
 	log        *slog.Logger
 }
 
@@ -35,7 +35,7 @@ func NewService(
 	repo *Repository,
 	auditSvc *audit.Service,
 	cm *crypto.Manager,
-	billingSvc *billing.Service, // NEW
+	billingSvc *billing.Service,
 	log *slog.Logger,
 ) *Service {
 	return &Service{
@@ -153,9 +153,6 @@ func (s *Service) Create(ctx context.Context, req CreateRequest, actor auth.Acto
 			return err
 		}
 
-		// NEW: Start the subscription. Uses the plan already on the company row
-		// (which defaults to "store"). StartTrialInTx updates companies cache,
-		// inserts the subscriptions row, and appends the subscription_events row.
 		if _, err := s.billingSvc.StartTrialInTx(
 			ctx, tx, companyID, billing.PlanCode(req.Plan), actor, ip, ua,
 		); err != nil {
@@ -205,7 +202,6 @@ func (s *Service) CreateLocation(ctx context.Context, companyUUID uuid.UUID, req
 			return err
 		}
 
-		// NEW: enforce max_locations from the resolved plan limits.
 		limits, err := billing.ResolveLimits(ctx, tx, company.ID)
 		if err != nil {
 			return err
@@ -268,14 +264,13 @@ func (s *Service) GetLimits(ctx context.Context, companyUUID uuid.UUID) (*Compan
 	return &CompanyLimitsView{Limits: limits, Usage: usage}, nil
 }
 
-// CompanyLimitsView is the internal wrapper the handler will convert to JSON.
 type CompanyLimitsView struct {
 	Limits *billing.CompanyLimits
 	Usage  *billing.UsageSnapshot
 }
 
 // ============================================================
-// Update — unchanged from before
+// Update
 // ============================================================
 
 func (s *Service) Update(ctx context.Context, companyUUID uuid.UUID, req UpdateRequest, actor auth.Actor, ip, ua string) (*Company, error) {
@@ -342,7 +337,7 @@ func (s *Service) Update(ctx context.Context, companyUUID uuid.UUID, req UpdateR
 }
 
 // ============================================================
-// Read / Status / Location list — unchanged
+// Read / Status / Location list
 // ============================================================
 
 func (s *Service) GetByUUID(ctx context.Context, companyUUID uuid.UUID) (*Company, error) {
@@ -359,6 +354,185 @@ func (s *Service) ListLocations(ctx context.Context, companyUUID uuid.UUID) ([]*
 		return nil, err
 	}
 	return s.repo.ListLocations(ctx, s.db.DBTX(), c.ID)
+}
+
+// ============================================================
+// Company Users — list & update identity fields
+// ============================================================
+
+func (s *Service) ListUsers(ctx context.Context, companyUUID uuid.UUID) ([]CompanyUserResponse, error) {
+	company, err := s.repo.GetByUUID(ctx, s.db.DBTX(), companyUUID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.repo.ListCompanyUsers(ctx, s.db.DBTX(), company.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]CompanyUserResponse, 0, len(rows))
+	for _, row := range rows {
+		resp, err := s.toCompanyUserResponse(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *resp)
+	}
+	return out, nil
+}
+
+func (s *Service) UpdateUser(
+	ctx context.Context,
+	companyUUID, userID uuid.UUID,
+	req UpdateCompanyUserRequest,
+	actor auth.Actor,
+	ip, ua string,
+) (*CompanyUserResponse, error) {
+	if req.Username == nil && req.FullName == nil && req.Phone == nil {
+		return nil, ErrNoFieldsToUpdate
+	}
+
+	if req.Username != nil {
+		u := strings.TrimSpace(*req.Username)
+		if len(u) < 3 || len(u) > 100 {
+			return nil, apperr.Validation("INVALID_USERNAME", "username must be 3-100 characters")
+		}
+		req.Username = &u
+	}
+	if req.FullName != nil {
+		fn := strings.TrimSpace(*req.FullName)
+		if len(fn) < 1 || len(fn) > 255 {
+			return nil, apperr.Validation("INVALID_FULL_NAME", "full_name must be 1-255 characters")
+		}
+		req.FullName = &fn
+	}
+	if req.Phone != nil {
+		p := strings.TrimSpace(*req.Phone)
+		if !phone.IsValidIndiaMobile(p) {
+			return nil, apperr.Validation("INVALID_PHONE",
+				"phone must be a valid India mobile in E.164: +91 followed by 10 digits starting 6-9")
+		}
+		req.Phone = &p
+	}
+
+	var result *CompanyUserResponse
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		company, err := s.repo.GetByUUID(ctx, tx, companyUUID)
+		if err != nil {
+			return err
+		}
+
+		before, err := s.repo.GetCompanyUser(ctx, tx, company.ID, userID)
+		if err != nil {
+			return err
+		}
+
+		params := UpdateCompanyUserParams{
+			Username: req.Username,
+		}
+		if req.FullName != nil {
+			sealed, err := s.crypto.Encrypt([]byte(*req.FullName), "full_name")
+			if err != nil {
+				return apperr.Internal(fmt.Errorf("encrypt full_name: %w", err))
+			}
+			params.FullName = req.FullName
+			params.FullNameEncrypted = sealed.Ciphertext
+			params.FullNameDEK = &sealed.WrappedDEK
+			params.FullNameKeyID = &sealed.KeyID
+		}
+		if req.Phone != nil {
+			sealed, err := s.crypto.Encrypt([]byte(*req.Phone), "phone")
+			if err != nil {
+				return apperr.Internal(fmt.Errorf("encrypt phone: %w", err))
+			}
+			phoneHash := s.crypto.Hash([]byte(*req.Phone))
+			params.PhoneHash = &phoneHash
+			params.PhoneEncrypted = sealed.Ciphertext
+			params.PhoneDEK = &sealed.WrappedDEK
+			params.PhoneKeyID = &sealed.KeyID
+		}
+
+		if err := s.repo.UpdateCompanyUser(ctx, tx, userID, params); err != nil {
+			return err
+		}
+
+		if req.Phone != nil || req.Username != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE device_sessions
+				SET revoked_at = now()
+				WHERE user_id = $1 AND revoked_at IS NULL
+			`, userID); err != nil {
+				return fmt.Errorf("revoke user sessions: %w", err)
+			}
+		}
+
+		after, err := s.repo.GetCompanyUser(ctx, tx, company.ID, userID)
+		if err != nil {
+			return err
+		}
+		result, err = s.toCompanyUserResponse(after)
+		if err != nil {
+			return err
+		}
+
+		return s.audit.Log(ctx, tx, audit.Entry{
+			Action:     "company.user_update",
+			EntityType: "company_user",
+			EntityID:   userID.String(),
+			CompanyID:  &company.ID,
+			Actor:      actor,
+			Before: audit.JSONOf(map[string]any{
+				"username": before.Username,
+			}),
+			After: audit.JSONOf(map[string]any{
+				"username":          after.Username,
+				"full_name_changed": req.FullName != nil,
+				"phone_changed":     req.Phone != nil,
+			}),
+			IPAddress: ip,
+			UserAgent: ua,
+		})
+	})
+	return result, err
+}
+
+func (s *Service) toCompanyUserResponse(row *CompanyUserRow) (*CompanyUserResponse, error) {
+	fullName := row.FullName
+	if len(row.FullNameEncrypted) > 0 && row.FullNameEncryptedDEK != nil && row.FullNameKeyID != nil {
+		plain, err := s.crypto.Decrypt(crypto.SealedBytes{
+			Ciphertext: row.FullNameEncrypted,
+			WrappedDEK: *row.FullNameEncryptedDEK,
+			KeyID:      *row.FullNameKeyID,
+		}, "full_name")
+		if err != nil {
+			return nil, apperr.Internal(fmt.Errorf("decrypt full_name: %w", err))
+		}
+		fullName = string(plain)
+	}
+
+	var phonePlain string
+	if len(row.PhoneEncrypted) > 0 && row.PhoneEncryptedDEK != nil && row.PhoneKeyID != nil {
+		plain, err := s.crypto.Decrypt(crypto.SealedBytes{
+			Ciphertext: row.PhoneEncrypted,
+			WrappedDEK: *row.PhoneEncryptedDEK,
+			KeyID:      *row.PhoneKeyID,
+		}, "phone")
+		if err != nil {
+			return nil, apperr.Internal(fmt.Errorf("decrypt phone: %w", err))
+		}
+		phonePlain = string(plain)
+	}
+
+	return &CompanyUserResponse{
+		UserID:    row.UserID,
+		Username:  row.Username,
+		FullName:  fullName,
+		Phone:     phonePlain,
+		RoleName:  row.RoleName,
+		IsActive:  row.IsActive,
+		LastLogin: row.LastLogin,
+		JoinedAt:  row.JoinedAt,
+	}, nil
 }
 
 func (s *Service) TransitionStatus(ctx context.Context, companyUUID uuid.UUID, req TransitionStatusRequest, actor auth.Actor, ip, ua string) (*Company, error) {
@@ -576,7 +750,7 @@ func (s *Service) UpdateLimits(
 }
 
 // ============================================================
-// Idempotency helpers — unchanged
+// Idempotency helpers
 // ============================================================
 
 func (s *Service) reserveIdemKey(ctx context.Context, q db.DBTX, key string) (bool, *Company, error) {
@@ -622,7 +796,7 @@ func (s *Service) finalizeIdemKey(ctx context.Context, q db.DBTX, key string, st
 }
 
 // ============================================================
-// Validation — now accepts "free" plan, requires default_location
+// Validation — single "store" plan
 // ============================================================
 
 func validateCreate(req *CreateRequest) error {
@@ -635,8 +809,8 @@ func validateCreate(req *CreateRequest) error {
 	if !isValidSlug(req.Slug) {
 		return apperr.Validation("INVALID_SLUG", "slug must contain only lowercase letters, digits, and hyphens")
 	}
-	if req.Plan != "" && req.Plan != "free" && req.Plan != "store" && req.Plan != "store_pro" {
-		return apperr.Validation("INVALID_PLAN", "plan must be free, store or store_pro")
+	if req.Plan != "" && req.Plan != "store" {
+		return apperr.Validation("INVALID_PLAN", "plan must be store")
 	}
 	if req.TrialDays < 0 || req.TrialDays > 365 {
 		return apperr.Validation("INVALID_TRIAL_DAYS", "trial_days must be between 0 and 365")
@@ -724,8 +898,8 @@ func validateUpdate(req UpdateRequest) error {
 			return apperr.Validation("INVALID_NAME", "name must be 2-255 characters")
 		}
 	}
-	if req.Plan != nil && *req.Plan != "free" && *req.Plan != "store" && *req.Plan != "store_pro" {
-		return apperr.Validation("INVALID_PLAN", "plan must be free, store or store_pro")
+	if req.Plan != nil && *req.Plan != "store" {
+		return apperr.Validation("INVALID_PLAN", "plan must be store")
 	}
 	if req.GSTIN != nil && *req.GSTIN != "" && !isValidGSTIN(*req.GSTIN) {
 		return apperr.Validation("INVALID_GSTIN", "gstin must be 15 characters")
@@ -763,7 +937,7 @@ func idempotencyKey(ctx context.Context) string {
 }
 
 // ============================================================
-// Audit redaction — unchanged
+// Audit redaction
 // ============================================================
 
 func auditJSON(c *Company) []byte {

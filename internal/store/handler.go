@@ -4,7 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-
+	"strconv"
+	"github.com/go-chi/chi/v5"
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
 	"github.com/bhavikachhabra/mr-store-manager/internal/handler"
 )
@@ -30,7 +31,15 @@ func (h *Handler) MyLocations(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListLocations(w http.ResponseWriter, r *http.Request) {
 	actor := h.MustActor(r.Context())
-	locs, err := h.svc.ListLocations(r.Context(), actor)
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	if status == "" {
+		status = "active"
+	}
+	if status != "active" && status != "inactive" && status != "all" {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_LOCATION_STATUS", "status must be active, inactive, or all")
+		return
+	}
+	locs, err := h.svc.ListLocations(r.Context(), actor, status)
 	if err != nil {
 		h.Fail(w, err)
 		return
@@ -38,6 +47,25 @@ func (h *Handler) ListLocations(w http.ResponseWriter, r *http.Request) {
 	h.Success(w, locs)
 }
 
+func (h *Handler) UpdateLocation(w http.ResponseWriter, r *http.Request) {
+	locID, err := strconv.ParseInt(chi.URLParam(r, "locationID"), 10, 64)
+	if err != nil || locID <= 0 {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_LOCATION_ID", "locationID must be a positive integer")
+		return
+	}
+	var req UpdateLocationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	loc, err := h.svc.UpdateLocation(r.Context(), locID, req, actor, h.ClientIP(r), h.UserAgent(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, loc)
+}
 func (h *Handler) CreateLocation(w http.ResponseWriter, r *http.Request) {
 	var req CreateLocationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

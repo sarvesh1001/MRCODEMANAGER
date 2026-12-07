@@ -20,4 +20,5 @@ var (
 	ErrLocationNotFound           = apperr.NotFound("LOCATION_NOT_FOUND", "location not found in this company")
 	ErrLocationDuplicateCode      = apperr.Conflict("LOCATION_DUPLICATE_CODE", "location code already exists for this branch")
 	ErrLocationDuplicateName      = apperr.Conflict("LOCATION_DUPLICATE_NAME", "location name already exists in this company")
+	ErrLocationLimitReached       = apperr.Conflict("LOCATION_LIMIT_REACHED", "godown limit reached; pay ₹500/month per additional godown to add more")
 )

@@ -3,6 +3,7 @@ package catalog
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/handler"
 )
@@ -157,8 +158,13 @@ func (h *RefHandler) ListPersons(w http.ResponseWriter, r *http.Request) {
 	actor := h.MustActor(r.Context())
 	activeOnly := r.URL.Query().Get("active_only") != "false"
 	search := h.QueryString(r, "q", "")
-	ccID := h.QueryUUIDPtr(r, "cost_center_id")
-	items, err := h.svc.ListPersons(r.Context(), actor.CompanyID, search, ccID, activeOnly)
+	var godownID *int64
+	if raw := r.URL.Query().Get("godown_id"); raw != "" {
+		if gid, err := strconv.ParseInt(raw, 10, 64); err == nil && gid > 0 {
+			godownID = &gid
+		}
+	}
+	items, err := h.svc.ListPersons(r.Context(), actor.CompanyID, search, godownID, activeOnly)
 	if err != nil {
 		h.Fail(w, err)
 		return
@@ -166,39 +172,6 @@ func (h *RefHandler) ListPersons(w http.ResponseWriter, r *http.Request) {
 	h.Success(w, items)
 }
 
-func (h *RefHandler) CreatePerson(w http.ResponseWriter, r *http.Request) {
-	var req CreatePersonRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
-		return
-	}
-	actor := h.MustActor(r.Context())
-	out, err := h.svc.CreatePerson(r.Context(), req, actor, h.ClientIP(r), h.UserAgent(r))
-	if err != nil {
-		h.Fail(w, err)
-		return
-	}
-	h.Created(w, "", out)
-}
-
-func (h *RefHandler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
-	id, ok := h.UUIDParam(w, r, "id")
-	if !ok {
-		return
-	}
-	var req UpdatePersonRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
-		return
-	}
-	actor := h.MustActor(r.Context())
-	out, err := h.svc.UpdatePerson(r.Context(), id, req, actor, h.ClientIP(r), h.UserAgent(r))
-	if err != nil {
-		h.Fail(w, err)
-		return
-	}
-	h.Success(w, out)
-}
 func (h *RefHandler) ListVendorItems(w http.ResponseWriter, r *http.Request) {
 	id, ok := h.UUIDParam(w, r, "id")
 	if !ok {

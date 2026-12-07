@@ -50,22 +50,32 @@ func (s *Service) SetApprovalHook(h ApprovalHook) {
 }
 
 func (s *Service) Opening(ctx context.Context, godownID int64, req ReceiveRequest, actor auth.Actor) (*StockTransaction, error) {
+	txn, _, err := s.stockIn(ctx, godownID, TxnOpening, req, actor)
+	return txn, err
+}
+
+func (s *Service) OpeningWithStatus(ctx context.Context, godownID int64, req ReceiveRequest, actor auth.Actor) (*StockTransaction, bool, error) {
 	return s.stockIn(ctx, godownID, TxnOpening, req, actor)
 }
 
 func (s *Service) Receive(ctx context.Context, godownID int64, req ReceiveRequest, actor auth.Actor) (*StockTransaction, error) {
+	txn, _, err := s.stockIn(ctx, godownID, TxnReceipt, req, actor)
+	return txn, err
+}
+
+func (s *Service) ReceiveWithStatus(ctx context.Context, godownID int64, req ReceiveRequest, actor auth.Actor) (*StockTransaction, bool, error) {
 	return s.stockIn(ctx, godownID, TxnReceipt, req, actor)
 }
 
-func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, req ReceiveRequest, actor auth.Actor) (*StockTransaction, error) {
+func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, req ReceiveRequest, actor auth.Actor) (*StockTransaction, bool, error) {
 	if req.ItemID == uuid.Nil {
-		return nil, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+		return nil, false, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
 	}
 	if req.Quantity <= 0 {
-		return nil, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
+		return nil, false, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
 	}
 	if req.Rate != nil && *req.Rate < 0 {
-		return nil, apperr.Validation("INVALID_RATE", "rate must be >= 0")
+		return nil, false, apperr.Validation("INVALID_RATE", "rate must be >= 0")
 	}
 
 	txnID := uuid.New()
@@ -78,10 +88,12 @@ func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, r
 	}
 
 	var out *StockTransaction
+	var wasDuplicate bool
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if req.ClientTxnID != nil {
 			if existing, err := s.repo.GetTxnByID(ctx, tx, actor.CompanyID, txnID); err == nil {
 				out = existing
+				wasDuplicate = true
 				return nil
 			} else if !errors.Is(err, ErrTransactionNotFound) {
 				return err
@@ -120,15 +132,15 @@ func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, r
 			return err
 		}
 
+		var lastRatePtr, newAvgPtr *float64
 		if req.Rate != nil {
 			r := *req.Rate
 			newAvg := r
 			if item.MovingAvgRate != nil && companyQtyBefore > 0 {
 				newAvg = round4(((companyQtyBefore * *item.MovingAvgRate) + (baseQty * r)) / (companyQtyBefore + baseQty))
 			}
-			if err := s.repo.UpdateItemRates(ctx, tx, actor.CompanyID, item.ID, &r, &newAvg); err != nil {
-				return err
-			}
+			lastRatePtr = &r
+			newAvgPtr = &newAvg
 			if req.VendorID != nil {
 				_, _ = tx.Exec(ctx, `
 					INSERT INTO item_vendors (item_id, vendor_id, last_rate, last_purchase_at, is_preferred)
@@ -184,20 +196,25 @@ func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, r
 			return err
 		}
 
-		return s.repo.TouchItemLastReceived(ctx, tx, actor.CompanyID, item.ID, out.ServerTimestamp)
+		return s.repo.UpdateItemOnReceive(ctx, tx, actor.CompanyID, item.ID, lastRatePtr, newAvgPtr, out.ServerTimestamp)
 	})
-	return out, err
+	return out, wasDuplicate, err
 }
 
 func (s *Service) Issue(ctx context.Context, godownID int64, req IssueRequest, actor auth.Actor) (*StockTransaction, error) {
+	txn, _, err := s.IssueWithStatus(ctx, godownID, req, actor)
+	return txn, err
+}
+
+func (s *Service) IssueWithStatus(ctx context.Context, godownID int64, req IssueRequest, actor auth.Actor) (*StockTransaction, bool, error) {
 	if req.ItemID == uuid.Nil {
-		return nil, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+		return nil, false, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
 	}
 	if req.Quantity <= 0 {
-		return nil, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
+		return nil, false, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
 	}
 	if !isValidIssuedToType(req.IssuedToType) {
-		return nil, apperr.Validation("INVALID_ISSUED_TO_TYPE", "invalid issued_to_type")
+		return nil, false, apperr.Validation("INVALID_ISSUED_TO_TYPE", "invalid issued_to_type")
 	}
 
 	txnID := uuid.New()
@@ -210,10 +227,12 @@ func (s *Service) Issue(ctx context.Context, godownID int64, req IssueRequest, a
 	}
 
 	var out *StockTransaction
+	var wasDuplicate bool
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if req.ClientTxnID != nil {
 			if existing, err := s.repo.GetTxnByID(ctx, tx, actor.CompanyID, txnID); err == nil {
 				out = existing
+				wasDuplicate = true
 				return nil
 			} else if !errors.Is(err, ErrTransactionNotFound) {
 				return err
@@ -246,6 +265,12 @@ func (s *Service) Issue(ctx context.Context, godownID int64, req IssueRequest, a
 			if recipientName == nil && info.Name != "" {
 				recipientName = &info.Name
 			}
+		}
+		if req.CostCenterID != nil && *req.CostCenterID != uuid.Nil {
+			if err := s.repo.ValidateActiveCostCenter(ctx, tx, actor.CompanyID, *req.CostCenterID); err != nil {
+				return err
+			}
+			recipientCostCenterID = req.CostCenterID
 		}
 
 		snap, err := s.repo.EnsureAndLockBalance(ctx, tx, actor.CompanyID, godownID, item.ID)
@@ -291,6 +316,7 @@ func (s *Service) Issue(ctx context.Context, godownID int64, req IssueRequest, a
 			IssuedToType:    &itType,
 			IssuedToID:      req.IssuedToID,
 			IssuedToName:    recipientName,
+			CostCenterID:    recipientCostCenterID,
 			BatchNo:         trimUpperPtr(req.BatchNo),
 			ReferenceNo:     trimPtr(req.ReferenceNo),
 			PhotoURL:        trimPtr(req.PhotoURL),
@@ -347,21 +373,26 @@ func (s *Service) Issue(ctx context.Context, godownID int64, req IssueRequest, a
 		}
 		return nil
 	})
-	return out, err
+	return out, wasDuplicate, err
 }
 
 func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest, actor auth.Actor) (*StockTransaction, error) {
+	txn, _, err := s.ReturnWithStatus(ctx, godownID, req, actor)
+	return txn, err
+}
+
+func (s *Service) ReturnWithStatus(ctx context.Context, godownID int64, req ReturnRequest, actor auth.Actor) (*StockTransaction, bool, error) {
 	if req.ItemID == uuid.Nil {
-		return nil, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+		return nil, false, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
 	}
 	if req.Quantity <= 0 {
-		return nil, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
+		return nil, false, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
 	}
 	if req.IssuedToType != nil && !isValidIssuedToType(*req.IssuedToType) {
-		return nil, apperr.Validation("INVALID_ISSUED_TO_TYPE", "invalid issued_to_type")
+		return nil, false, apperr.Validation("INVALID_ISSUED_TO_TYPE", "invalid issued_to_type")
 	}
 	if req.ReasonCode != nil && !isValidReasonCode(*req.ReasonCode) {
-		return nil, apperr.Validation("INVALID_REASON_CODE", "invalid reason_code")
+		return nil, false, apperr.Validation("INVALID_REASON_CODE", "invalid reason_code")
 	}
 
 	txnID := uuid.New()
@@ -374,10 +405,12 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 	}
 
 	var out *StockTransaction
+	var wasDuplicate bool
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if req.ClientTxnID != nil {
 			if existing, err := s.repo.GetTxnByID(ctx, tx, actor.CompanyID, txnID); err == nil {
 				out = existing
+				wasDuplicate = true
 				return nil
 			} else if !errors.Is(err, ErrTransactionNotFound) {
 				return err
@@ -404,6 +437,12 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 			if recipientName == nil && info.Name != "" {
 				recipientName = &info.Name
 			}
+		}
+		if req.CostCenterID != nil && *req.CostCenterID != uuid.Nil {
+			if err := s.repo.ValidateActiveCostCenter(ctx, tx, actor.CompanyID, *req.CostCenterID); err != nil {
+				return err
+			}
+			recipientCostCenterID = req.CostCenterID
 		}
 
 		snap, err := s.repo.EnsureAndLockBalance(ctx, tx, actor.CompanyID, godownID, item.ID)
@@ -490,6 +529,7 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 			IssuedToType:    req.IssuedToType,
 			IssuedToID:      req.IssuedToID,
 			IssuedToName:    recipientName,
+			CostCenterID:    recipientCostCenterID,
 			ReasonCode:      req.ReasonCode,
 			BatchNo:         batchPtr,
 			ReferenceNo:     trimPtr(req.ReferenceNo),
@@ -518,21 +558,26 @@ func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest,
 			UnpricedQtyReturned: unpricedOrZero(baseQty, valPtr),
 		})
 	})
-	return out, err
+	return out, wasDuplicate, err
 }
 
 func (s *Service) Adjust(ctx context.Context, godownID int64, req AdjustRequest, actor auth.Actor, ip, ua string) (*StockTransaction, error) {
+	txn, _, err := s.AdjustWithStatus(ctx, godownID, req, actor, ip, ua)
+	return txn, err
+}
+
+func (s *Service) AdjustWithStatus(ctx context.Context, godownID int64, req AdjustRequest, actor auth.Actor, ip, ua string) (*StockTransaction, bool, error) {
 	if req.ItemID == uuid.Nil {
-		return nil, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+		return nil, false, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
 	}
 	if req.Quantity <= 0 {
-		return nil, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
+		return nil, false, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
 	}
 	if req.Direction != DirIn && req.Direction != DirOut {
-		return nil, apperr.Validation("INVALID_DIRECTION", "direction must be in or out")
+		return nil, false, apperr.Validation("INVALID_DIRECTION", "direction must be in or out")
 	}
 	if !isValidReasonCode(req.ReasonCode) {
-		return nil, apperr.Validation("INVALID_REASON_CODE", "valid reason_code is required for adjustment")
+		return nil, false, apperr.Validation("INVALID_REASON_CODE", "valid reason_code is required for adjustment")
 	}
 
 	txnID := uuid.New()
@@ -545,10 +590,12 @@ func (s *Service) Adjust(ctx context.Context, godownID int64, req AdjustRequest,
 	}
 
 	var out *StockTransaction
+	var wasDuplicate bool
 	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if req.ClientTxnID != nil {
 			if existing, err := s.repo.GetTxnByID(ctx, tx, actor.CompanyID, txnID); err == nil {
 				out = existing
+				wasDuplicate = true
 				return nil
 			} else if !errors.Is(err, ErrTransactionNotFound) {
 				return err
@@ -679,7 +726,7 @@ func (s *Service) Adjust(ctx context.Context, godownID int64, req AdjustRequest,
 		}
 		return nil
 	})
-	return out, err
+	return out, wasDuplicate, err
 }
 
 // ApplyStockTakeAdjustmentInTx posts a variance adjustment from an approved stock take session.
@@ -1022,7 +1069,7 @@ func (s *Service) ReverseInTx(
 		ID: revID, CompanyID: actor.CompanyID, GodownID: orig.GodownID, ItemID: orig.ItemID,
 		TxnType: TxnAdjustment, Direction: revDir, Quantity: orig.Quantity, UOM: orig.UOM,
 		Rate: orig.Rate, Value: orig.Value, IssuedToType: orig.IssuedToType, IssuedToID: orig.IssuedToID,
-		IssuedToName: orig.IssuedToName, ReasonCode: &rc, BatchNo: orig.BatchNo,
+		IssuedToName: orig.IssuedToName, CostCenterID: orig.CostCenterID, ReasonCode: &rc, BatchNo: orig.BatchNo,
 		ReferenceNo: orig.ReferenceNo, Notes: &note, DeviceTimestamp: time.Now().UTC(),
 		UserID: actor.UserID, DeviceID: devPtr, ReversalOf: &orig.ID,
 	})
@@ -1032,7 +1079,9 @@ func (s *Service) ReverseInTx(
 
 	if orig.TxnType == TxnIssue || orig.TxnType == TxnReturn || orig.TxnType == TxnAdjustment {
 		var costCenterID *uuid.UUID
-		if orig.IssuedToType != nil && orig.IssuedToID != nil {
+		if orig.CostCenterID != nil {
+			costCenterID = orig.CostCenterID
+		} else if orig.IssuedToType != nil && orig.IssuedToID != nil {
 			if info, rErr := s.repo.ResolveRecipient(ctx, tx, actor.CompanyID, *orig.IssuedToType, *orig.IssuedToID); rErr == nil {
 				costCenterID = info.CostCenterID
 			} else {
@@ -1130,7 +1179,6 @@ func (s *Service) ListTransactions(ctx context.Context, actor auth.Actor, f List
 	return s.repo.ListTransactions(ctx, s.db.DBTX(), actor.CompanyID, f)
 }
 
-
 func convertToBaseQty(qty float64, uom string, item *ItemMeta) (float64, string, error) {
 	u := strings.ToLower(strings.TrimSpace(uom))
 	if u == "" || u == item.BaseUOM {
@@ -1225,6 +1273,41 @@ func isValidReasonCode(rc string) bool {
 	}
 	return false
 }
-
+func (s *Service) RemoveGodownItem(ctx context.Context, godownID int64, itemID uuid.UUID, actor auth.Actor, ip, ua string) error {
+	if itemID == uuid.Nil {
+		return apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+	}
+	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		if _, err := s.repo.ValidateActiveGodown(ctx, tx, actor.CompanyID, godownID); err != nil {
+			return err
+		}
+		item, err := s.repo.GetActiveItem(ctx, tx, actor.CompanyID, itemID)
+		if err != nil {
+			return err
+		}
+		qty, exists, err := s.repo.LockBalanceForRemoval(ctx, tx, actor.CompanyID, godownID, itemID)
+		if err != nil {
+			return err
+		}
+		if exists && math.Abs(qty) > 0.00001 {
+			return apperr.Conflict(
+				"NON_ZERO_STOCK",
+				fmt.Sprintf("cannot remove %s from godown while %.4g %s is still in stock", item.Name, qty, item.BaseUOM),
+			)
+		}
+		if err := s.repo.DisableGodownItemAndDeleteZeroBalance(ctx, tx, actor.CompanyID, godownID, itemID, item.ReorderPoint); err != nil {
+			return err
+		}
+		return s.audit.Log(ctx, tx, audit.Entry{
+			Action:     "stock.godown_item.remove",
+			EntityType: "stock_balance",
+			EntityID:   fmt.Sprintf("%d:%s", godownID, itemID),
+			CompanyID:  &actor.CompanyID,
+			Actor:      actor,
+			IPAddress:  ip,
+			UserAgent:  ua,
+		})
+	})
+}
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }

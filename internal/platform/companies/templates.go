@@ -1,3 +1,4 @@
+
 package companies
 
 // RoleTemplate defines a built-in role every company receives at onboarding.
@@ -8,8 +9,8 @@ type RoleTemplate struct {
 	Permissions []string
 }
 
-// DefaultRoles returns the 5 built-in roles created for every company.
-// Permission names MUST match rows in `permissions.permission_name`.
+// DefaultRoles returns the 6 built-in roles created for every company.
+// Permission names MUST match rows in permissions.permission_name.
 // Unknown names are silently dropped by GrantRolePermissions — a typo
 // surfaces as a role with fewer permissions, never an error.
 func DefaultRoles() []RoleTemplate {
@@ -98,6 +99,17 @@ func DefaultRoles() []RoleTemplate {
 				"store.receive.create", "store.return.create",
 				"store.count.create", "store.count.view_own",
 				"store.item.view", "store.category.view",
+				"store.godown.view",
+			},
+		},
+		{
+			Name:        "person",
+			Level:       950,
+			Description: "Worker / Thekedar — receives stock and views own issued items & alerts",
+			Permissions: []string{
+				"store.issue.view_own",
+				"store.consumption.view_own",
+				"store.item.view",
 				"store.godown.view",
 			},
 		},

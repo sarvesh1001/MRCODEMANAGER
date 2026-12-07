@@ -17,7 +17,7 @@ const (
 	TypeExpiryAlert     = "expiry_alert"
 	TypeSyncFailure     = "sync_failure"
 	TypeItemIssued      = "item_issued"
-
+	TypeBulkSetupResult = "bulk_setup_result"
 	ChannelPush     = "push"
 	ChannelInApp    = "in_app"
 	ChannelWhatsApp = "whatsapp"

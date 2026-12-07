@@ -33,6 +33,7 @@ type Company struct {
 
 	OwnerUserReused bool `json:"owner_user_reused,omitempty"`
 }
+
 type CompanyLocation struct {
 	ID         int64     `json:"id"`
 	CompanyID  int64     `json:"company_id"`
@@ -48,4 +49,20 @@ type CompanyLocation struct {
 	Active     bool      `json:"active"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type CompanyUserRow struct {
+	UserID               uuid.UUID
+	Username             string
+	FullName             string
+	FullNameEncrypted    []byte
+	FullNameEncryptedDEK *string
+	FullNameKeyID        *uuid.UUID
+	PhoneEncrypted       []byte
+	PhoneEncryptedDEK    *string
+	PhoneKeyID           *uuid.UUID
+	RoleName             string
+	IsActive             bool
+	LastLogin            *time.Time
+	JoinedAt             time.Time
 }

@@ -18,6 +18,8 @@ var (
 		"username is required when the phone number is not yet registered")
 	ErrOwnerUsernameMismatch = apperr.Conflict("OWNER_USERNAME_MISMATCH",
 		"phone is registered under a different username")
+	ErrCompanyUserNotFound = apperr.NotFound("COMPANY_USER_NOT_FOUND", "user not found in this company")
+
 	ErrOwnerPhoneTaken       = apperr.Conflict("OWNER_PHONE_TAKEN", "phone number already registered")
 	ErrLocationDuplicateCode = apperr.Conflict("LOCATION_DUPLICATE_CODE", "location code already exists for this branch")
 	ErrLocationDuplicateName = apperr.Conflict("LOCATION_DUPLICATE_NAME", "location name already exists for this company")

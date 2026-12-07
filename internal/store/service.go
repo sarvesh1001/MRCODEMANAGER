@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-
+		"github.com/bhavikachhabra/mr-store-manager/internal/store/ledger"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-
+"github.com/bhavikachhabra/mr-store-manager/internal/store/notifications"
 	"github.com/bhavikachhabra/mr-store-manager/internal/apperr"
 	"github.com/bhavikachhabra/mr-store-manager/internal/audit"
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
@@ -22,7 +22,10 @@ type Service struct {
 	db     *db.Client
 	repo   *Repository
 	audit  *audit.Service
+	ledgerSvc *ledger.Service
 	crypto *crypto.Manager
+	notif      *notifications.Service
+	bulkWakeup func()
 	log    *slog.Logger
 }
 
@@ -34,10 +37,93 @@ func (s *Service) MyLocations(ctx context.Context, actor auth.Actor) ([]*Accessi
 	return s.repo.ListAccessibleLocations(ctx, s.db.DBTX(), actor.CompanyID, actor.UserID, actor.LocationScope, actor.PrimaryLocationID)
 }
 
-func (s *Service) ListLocations(ctx context.Context, actor auth.Actor) ([]*Location, error) {
-	return s.repo.ListLocations(ctx, s.db.DBTX(), actor.CompanyID)
+func (s *Service) ListLocations(ctx context.Context, actor auth.Actor, status string) ([]*Location, error) {
+	return s.repo.ListLocationsByStatus(ctx, s.db.DBTX(), actor.CompanyID, status)
 }
 
+func (s *Service) UpdateLocation(ctx context.Context, locationID int64, req UpdateLocationRequest, actor auth.Actor, ip, ua string) (*Location, error) {
+	if req.Name == nil && req.BranchCode == nil && req.Code == nil && req.Type == nil &&
+		req.Address == nil && req.City == nil && req.State == nil && req.Pincode == nil && req.Active == nil {
+		return nil, apperr.Validation("NO_FIELDS_TO_UPDATE", "at least one field must be provided")
+	}
+
+	if req.Name != nil {
+		n := strings.TrimSpace(*req.Name)
+		if len(n) < 2 || len(n) > 255 {
+			return nil, apperr.Validation("INVALID_LOCATION_NAME", "name must be 2-255 characters")
+		}
+		req.Name = &n
+	}
+	if req.BranchCode != nil {
+		bc := strings.ToUpper(strings.TrimSpace(*req.BranchCode))
+		if len(bc) < 2 || len(bc) > 30 || !isValidCode(bc) {
+			return nil, apperr.Validation("INVALID_BRANCH_CODE", "branch_code must be 2-30 alphanumeric/hyphen/underscore characters")
+		}
+		req.BranchCode = &bc
+	}
+	if req.Code != nil {
+		c := strings.ToUpper(strings.TrimSpace(*req.Code))
+		if len(c) < 1 || len(c) > 30 || !isValidCode(c) {
+			return nil, apperr.Validation("INVALID_LOCATION_CODE", "code must be 1-30 alphanumeric/hyphen/underscore characters")
+		}
+		req.Code = &c
+	}
+	if req.Type != nil {
+		t := strings.ToLower(strings.TrimSpace(*req.Type))
+		switch t {
+		case "godown", "factory", "office", "warehouse":
+		default:
+			return nil, apperr.Validation("INVALID_LOCATION_TYPE", "type must be godown, factory, office, or warehouse")
+		}
+		req.Type = &t
+	}
+
+	var updated *Location
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := s.repo.LockCompany(ctx, tx, actor.CompanyID); err != nil {
+			return err
+		}
+		before, err := s.repo.GetLocationByID(ctx, tx, actor.CompanyID, locationID)
+		if err != nil {
+			return err
+		}
+		if before.IsDefault && req.Active != nil && !*req.Active {
+			return apperr.Validation("CANNOT_DEACTIVATE_DEFAULT_LOCATION", "cannot deactivate the default godown")
+		}
+		if !before.Active && req.Active != nil && *req.Active {
+			limits, err := billing.ResolveLimits(ctx, tx, actor.CompanyID)
+			if err != nil {
+				return err
+			}
+			if limits.MaxLocations != -1 {
+				count, err := s.repo.CountActiveLocations(ctx, tx, actor.CompanyID)
+				if err != nil {
+					return err
+				}
+				if count >= int64(limits.MaxLocations) {
+					return billing.LimitError("LOCATION", limits.Plan, limits.MaxLocations, int(count))
+				}
+			}
+		}
+
+		updated, err = s.repo.UpdateLocation(ctx, tx, actor.CompanyID, locationID, req)
+		if err != nil {
+			return err
+		}
+		return s.audit.Log(ctx, tx, audit.Entry{
+			Action:     "store_location.update",
+			EntityType: "company_location",
+			EntityID:   fmt.Sprintf("%d", locationID),
+			CompanyID:  &actor.CompanyID,
+			Actor:      actor,
+			Before:     audit.JSONOf(before),
+			After:      audit.JSONOf(updated),
+			IPAddress:  ip,
+			UserAgent:  ua,
+		})
+	})
+	return updated, err
+}
 func (s *Service) CreateLocation(ctx context.Context, req CreateLocationRequest, actor auth.Actor, ip, ua string) (*Location, error) {
 	if err := normalizeAndValidateStoreLocation(&req); err != nil {
 		return nil, err
@@ -740,4 +826,7 @@ func employeeAuditView(e *Employee) map[string]any {
 		"location_grants":       e.LocationGrants,
 		"is_active":             e.IsActive,
 	}
+}
+func (s *Service) SetLedger(l *ledger.Service) {
+    s.ledgerSvc = l
 }

@@ -19,11 +19,12 @@ import (
 // ============================================================
 
 type Config struct {
-	Env       string
-	LogLevel  string
-	LogFormat string
-	HTTPAddr  string
-	Razorpay  RazorpayConfig
+	Env          string
+	LogLevel     string
+	LogFormat    string
+	HTTPAddr     string
+	MetricsToken string
+	Razorpay     RazorpayConfig
 
 	Server       ServerConfig
 	DB           DBConfig
@@ -37,6 +38,7 @@ type Config struct {
 	RateLimiting RateLimitingConfig
 	Security     SecurityConfig
 }
+
 type RazorpayConfig struct {
 	KeyID         string
 	KeySecret     string
@@ -56,8 +58,8 @@ type ServerConfig struct {
 type DBConfig struct {
 	Host     string
 	Port     int
-	ReadHost string // NEW: optional read-replica host (empty = no replica)
-	ReadPort int    // NEW: optional read-replica port (<=0 falls back to Port)
+	ReadHost string // optional read-replica host (empty = no replica)
+	ReadPort int    // optional read-replica port (<=0 falls back to Port)
 	User     string
 	Password string
 	Name     string
@@ -208,10 +210,11 @@ func load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Env:       environment,
-		LogLevel:  logLevel,
-		LogFormat: logFormat,
-		HTTPAddr:  getEnv("HTTP_ADDR", ":8080"),
+		Env:          environment,
+		LogLevel:     logLevel,
+		LogFormat:    logFormat,
+		HTTPAddr:     getEnv("HTTP_ADDR", ":8080"),
+		MetricsToken: getSecureEnv("METRICS_TOKEN", ""),
 
 		Server: ServerConfig{
 			ReadTimeout:  getEnvAsDuration("SERVER_READ_TIMEOUT", 15*time.Second),
@@ -222,8 +225,8 @@ func load() (*Config, error) {
 		DB: DBConfig{
 			Host:     getEnv("DB_HOST", "localhost"),
 			Port:     getEnvAsInt("DB_PORT", 6432),
-			ReadHost: getEnv("DB_READ_HOST", ""),    // NEW
-			ReadPort: getEnvAsInt("DB_READ_PORT", 0), // NEW
+			ReadHost: getEnv("DB_READ_HOST", ""),
+			ReadPort: getEnvAsInt("DB_READ_PORT", 0),
 			User:     mustEnv("DB_USER"),
 			Password: getSecureEnv("DB_PASSWORD", ""),
 			Name:     mustEnv("DB_NAME"),
@@ -293,8 +296,8 @@ func load() (*Config, error) {
 		"http_addr", cfg.HTTPAddr,
 		"db_host", cfg.DB.Host,
 		"db_port", cfg.DB.Port,
-		"db_read_host", cfg.DB.ReadHost, // NEW
-		"db_read_port", cfg.DB.ReadPort, // NEW
+		"db_read_host", cfg.DB.ReadHost,
+		"db_read_port", cfg.DB.ReadPort,
 		"db_pool_max", cfg.DB.MaxConns,
 		"jwt_access_ttl", cfg.JWT.AccessTTL,
 		"mpin_max_attempts", cfg.MPIN.MaxAttempts,
@@ -439,9 +442,6 @@ func validateConfig(c *Config) {
 		panic(fmt.Sprintf("DB_MIN_CONNS (%d) > DB_MAX_CONNS (%d)", c.DB.MinConns, c.DB.MaxConns))
 	}
 
-	// NEW: read-replica validation. ReadPort only matters when ReadHost is set;
-	// when omitted (<=0) it inherits DB_PORT, so only an explicit out-of-range
-	// value is a hard error.
 	if c.DB.HasReadReplica() {
 		if c.DB.ReadPort < 0 || c.DB.ReadPort > 65535 {
 			panic(fmt.Sprintf("DB_READ_PORT out of range: %d", c.DB.ReadPort))

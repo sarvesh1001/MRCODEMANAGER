@@ -15,6 +15,7 @@ services:
     volumes:
       - mr_store_pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+      - ./docker/postgres/01-mbison.sh:/docker-entrypoint-initdb.d/01-mbison.sh:ro
     command: >
       postgres
       -c max_connections=200
@@ -51,10 +52,12 @@ services:
       DB_PASSWORD: ${POSTGRES_PASSWORD}
       DB_NAME:     ${POSTGRES_DB}
       LISTEN_PORT: "6432"
+      STATS_USERS: ${POSTGRES_USER}
       POOL_MODE: transaction
       MAX_CLIENT_CONN: "500"
       DEFAULT_POOL_SIZE: "25"
       RESERVE_POOL_SIZE: "5"
+      MAX_PREPARED_STATEMENTS: "200"
       AUTH_TYPE: plain
       IGNORE_STARTUP_PARAMETERS: extra_float_digits,options,statement_timeout
     healthcheck:
@@ -74,3 +77,48 @@ networks:
   mr-store-net:
     name: mr-store-net
     driver: bridge
+
+
+
+
+
+
+
+
+
+
+# # Production overrides for Postgres + PgBouncer (sized for an 8 GB RAM / 4 vCPU DB host;
+# # override via env vars for larger/smaller instances).
+# services:
+#   postgres:
+#     ports: !reset [] # Do not bind Postgres publicly in prod; keep internal to mr-store-net
+#     command: >
+#       postgres
+#       -c max_connections=${PG_MAX_CONNECTIONS:-300}
+#       -c shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+#       -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+#       -c work_mem=${PG_WORK_MEM:-16MB}
+#       -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+#       -c wal_buffers=16MB
+#       -c checkpoint_completion_target=0.9
+#       -c max_wal_size=4GB
+#       -c random_page_cost=1.1
+#       -c effective_io_concurrency=200
+#       -c log_min_duration_statement=500
+#       -c statement_timeout=30000
+#       -c idle_in_transaction_session_timeout=60000
+#       -c autovacuum_naptime=15s
+#       -c autovacuum_vacuum_scale_factor=0.05
+#       -c autovacuum_analyze_scale_factor=0.02
+
+#   pgbouncer:
+#     ports: !reset [] # Expose only on internal network or bind to private VPC IP if external
+#     environment:
+#       POOL_MODE: transaction
+#       MAX_CLIENT_CONN: "${PGBOUNCER_MAX_CLIENT_CONN:-2000}"
+#       DEFAULT_POOL_SIZE: "${PGBOUNCER_DEFAULT_POOL_SIZE:-50}"
+#       RESERVE_POOL_SIZE: "${PGBOUNCER_RESERVE_POOL_SIZE:-10}"
+#       RESERVE_POOL_TIMEOUT: "3"
+#       MAX_PREPARED_STATEMENTS: "200"
+#       SERVER_LIFETIME: "3600"
+#       SERVER_IDLE_TIMEOUT: "600"    

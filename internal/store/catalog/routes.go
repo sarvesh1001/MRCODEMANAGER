@@ -24,6 +24,7 @@ func RegisterRoutes(r chi.Router, refH *RefHandler, itemH *ItemHandler) {
 		Patch("/vendors/{id}", refH.UpdateVendor)
 	r.With(auth.RequireAnyPermission(auth.PermStoreVendorView, auth.PermStoreItemView)).
 		Get("/vendors/{id}/items", refH.ListVendorItems)
+
 	// Cost Centers (departments / lines / machines / shifts)
 	r.With(auth.RequirePermission(auth.PermStoreDepartmentView)).
 		Get("/cost-centers", refH.ListCostCenters)
@@ -32,13 +33,9 @@ func RegisterRoutes(r chi.Router, refH *RefHandler, itemH *ItemHandler) {
 	r.With(auth.RequirePermission(auth.PermStoreDepartmentManage)).
 		Patch("/cost-centers/{id}", refH.UpdateCostCenter)
 
-	// Persons (workers receiving stock — storekeepers can view when issuing)
-	r.With(auth.RequireAnyPermission(auth.PermStoreDepartmentView, auth.PermStoreIssueCreate)).
+	// Persons (reads active company_employees; optionally filtered by ?godown_id=)
+	r.With(auth.RequireAnyPermission(auth.PermStoreDepartmentView, auth.PermStoreIssueCreate, auth.PermStoreUserView)).
 		Get("/persons", refH.ListPersons)
-	r.With(auth.RequirePermission(auth.PermStoreDepartmentManage)).
-		Post("/persons", refH.CreatePerson)
-	r.With(auth.RequirePermission(auth.PermStoreDepartmentManage)).
-		Patch("/persons/{id}", refH.UpdatePerson)
 
 	// Items + QR scan + Item Vendors
 	r.With(auth.RequirePermission(auth.PermStoreItemView)).

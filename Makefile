@@ -58,3 +58,11 @@ psql:
 
 pgb:
 	PGPASSWORD=MrStoreLocalDev2026 psql -h localhost -p 6432 -U mrstore -d mrstore_dev
+obs-up:
+	docker compose -f docker-compose.yml -f docker-compose.obs.yml up -d
+
+obs-down:
+	docker compose -f docker-compose.yml -f docker-compose.obs.yml down	
+run-obs:
+	mkdir -p logs
+	LOG_FORMAT=json go run ./cmd/api 2>&1 | tee -a logs/api.log	

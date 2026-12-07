@@ -44,22 +44,6 @@ func (r *Repository) GetCompanyTimezone(ctx context.Context, q db.DBTX, companyI
 	return tz, loc
 }
 
-func (r *Repository) GetPersonIDByUserID(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) (*uuid.UUID, error) {
-	var pid uuid.UUID
-	err := q.QueryRow(ctx, `
-		SELECT id FROM persons
-		WHERE company_id = $1 AND user_id = $2 AND is_active = true
-		LIMIT 1
-	`, companyID, userID).Scan(&pid)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &pid, nil
-}
-
 // ── #1 Leak / Shrinkage ──────────────────────────────────────────────────────
 
 func (r *Repository) QueryLeakItems(
@@ -98,7 +82,9 @@ func (r *Repository) QueryLeakItems(
 			JOIN stock_take_sessions sts ON sts.id = stl.session_id
 			JOIN company_locations cl ON cl.id = sts.godown_id
 			JOIN items i ON i.id = stl.item_id
-			LEFT JOIN stock_transactions adj ON adj.id = stl.adjustment_txn_id
+			LEFT JOIN stock_transactions adj
+			  ON adj.company_id = $1
+			 AND adj.id = stl.adjustment_txn_id
 			WHERE sts.company_id = $1
 			  AND sts.status = 'approved'
 			  AND sts.approved_at >= $2
@@ -133,7 +119,7 @@ func (r *Repository) QueryLeakItems(
 			  AND st.server_timestamp < $3
 			  AND NOT EXISTS (
 			      SELECT 1 FROM stock_transactions r
-			      WHERE r.company_id = st.company_id AND r.reversal_of = st.id
+			      WHERE r.company_id = $1 AND r.reversal_of = st.id
 			  )
 			  %s
 			GROUP BY st.godown_id, cl.name, st.item_id, i.name, i.base_uom, COALESCE(st.reason_code, 'unknown')
@@ -671,7 +657,7 @@ func (r *Repository) QueryVendorComparison(
 		"st.issued_to_id IS NOT NULL",
 		"st.server_timestamp >= $2",
 		"st.server_timestamp < $3",
-		"NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id)",
+		"NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id)",
 	}
 	args := []any{companyID, fromUTC, toExclusiveUTC}
 	idx := 4
@@ -746,11 +732,8 @@ func (r *Repository) QueryReorderStatus(ctx context.Context, q db.DBTX, companyI
 		"i.is_active = true",
 		"cl.company_id = $1",
 		"cl.active = true",
+		"COALESCE(rr.alert_enabled, true) = true",
 		"COALESCE(rr.reorder_point, i.reorder_point) > 0",
-		// Only surface (item, godown) pairs with an actual relationship — a
-		// reorder rule was configured, stock was recorded, or the godown is
-		// the default. Prevents secondary godowns from drowning the report in
-		// 0-qty phantom alerts for items they have never stocked or configured.
 		"(rr.id IS NOT NULL OR sb.item_id IS NOT NULL OR cl.is_default = true)",
 	}
 	args := []any{companyID, since30, localToday}
@@ -888,7 +871,9 @@ func (r *Repository) QueryApprovals(
 		JOIN company_users req_u ON req_u.user_id = ar.requested_by
 		LEFT JOIN company_users rev_u ON rev_u.user_id = ar.reviewed_by
 		LEFT JOIN stock_transactions st
-		  ON ar.reference_type = 'stock_transaction' AND st.id = ar.reference_id AND st.company_id = ar.company_id
+		  ON ar.reference_type = 'stock_transaction'
+		 AND st.company_id = $1
+		 AND st.id = ar.reference_id
 		LEFT JOIN items i ON i.id = st.item_id
 		LEFT JOIN company_locations cl_st ON cl_st.id = st.godown_id
 		LEFT JOIN stock_take_sessions sts
@@ -920,6 +905,13 @@ func (r *Repository) QueryApprovals(
 
 // ── Person Consumption Report ────────────────────────────────────────────────
 
+func (r *Repository) GetPersonIDByUserID(_ context.Context, _ db.DBTX, _ int64, userID uuid.UUID) (*uuid.UUID, error) {
+	uid := userID
+	return &uid, nil
+}
+
+// ── Person Consumption Report ────────────────────────────────────────────────
+
 func (r *Repository) QueryByPerson(
 	ctx context.Context,
 	q db.DBTX,
@@ -936,7 +928,7 @@ func (r *Repository) QueryByPerson(
 		"st.reversal_of IS NULL",
 		"st.server_timestamp >= $2",
 		"st.server_timestamp < $3",
-		"NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id)",
+		"NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id)",
 	}
 	args := []any{companyID, fromUTC, toExclusiveUTC}
 	idx := 4
@@ -951,7 +943,7 @@ func (r *Repository) QueryByPerson(
 		idx++
 	}
 	if costCenterID != nil {
-		where = append(where, fmt.Sprintf("p.cost_center_id = $%d", idx))
+		where = append(where, fmt.Sprintf("st.cost_center_id = $%d", idx))
 		args = append(args, *costCenterID)
 		idx++
 	}
@@ -961,7 +953,10 @@ func (r *Repository) QueryByPerson(
 	}
 
 	rows, err := q.Query(ctx, `
-		SELECT p.id, p.name, p.employee_code, cc.name,
+		SELECT u.user_id,
+		       COALESCE(NULLIF(u.full_name, ''), u.username),
+		       ce.employee_code,
+		       COALESCE(MAX(cc.name), MAX(cr.role_name)),
 		       st.item_id, i.name, i.base_uom,
 		       COUNT(*) FILTER (WHERE st.txn_type = 'issue')::int AS issue_count,
 		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' THEN st.quantity ELSE 0 END), 0) AS qty_issued,
@@ -971,12 +966,14 @@ func (r *Repository) QueryByPerson(
 		       COALESCE(SUM(CASE WHEN st.value IS NULL THEN (CASE WHEN st.txn_type = 'issue' THEN st.quantity ELSE -st.quantity END) ELSE 0 END), 0) AS unpriced_qty,
 		       MAX(st.server_timestamp) FILTER (WHERE st.txn_type = 'issue') AS last_issued_at
 		FROM stock_transactions st
-		JOIN persons p ON p.id = st.issued_to_id AND p.company_id = st.company_id
-		LEFT JOIN cost_centers cc ON cc.id = p.cost_center_id
+		JOIN company_users u ON u.user_id = st.issued_to_id
+		LEFT JOIN company_employees ce ON ce.company_id = st.company_id AND ce.user_id = st.issued_to_id
+		LEFT JOIN company_roles cr ON cr.role_id = ce.role_id
+		LEFT JOIN cost_centers cc ON cc.id = st.cost_center_id
 		JOIN items i ON i.id = st.item_id
 		WHERE `+strings.Join(where, " AND ")+`
-		GROUP BY p.id, p.name, p.employee_code, cc.name, st.item_id, i.name, i.base_uom
-		ORDER BY net_val DESC, net_qty DESC, p.name ASC, i.name ASC
+		GROUP BY u.user_id, u.full_name, u.username, ce.employee_code, st.item_id, i.name, i.base_uom
+		ORDER BY net_val DESC, net_qty DESC, COALESCE(NULLIF(u.full_name, ''), u.username) ASC, i.name ASC
 	`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query by person: %w", err)
@@ -991,6 +988,83 @@ func (r *Repository) QueryByPerson(
 			&row.ItemID, &row.ItemName, &row.BaseUOM,
 			&row.IssueCount, &row.QtyIssued, &row.QtyReturned, &row.NetQty, &row.NetValue,
 			&row.UnpricedQty, &row.LastIssuedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) QueryByPersonTimeline(
+	ctx context.Context,
+	q db.DBTX,
+	companyID int64,
+	granularity string,
+	tz string,
+	godownID *int64,
+	personID, itemID *uuid.UUID,
+	fromUTC, toExclusiveUTC time.Time,
+) ([]PersonPeriodRow, error) {
+	truncUnit := "day"
+	fmtMask := "YYYY-MM-DD"
+	if granularity == "monthly" {
+		truncUnit = "month"
+		fmtMask = "YYYY-MM"
+	}
+
+	where := []string{
+		"st.company_id = $1",
+		"st.issued_to_type = 'person'",
+		"st.issued_to_id IS NOT NULL",
+		"st.txn_type IN ('issue', 'return')",
+		"st.reversal_of IS NULL",
+		"st.server_timestamp >= $2",
+		"st.server_timestamp < $3",
+		"NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id)",
+	}
+	args := []any{companyID, fromUTC, toExclusiveUTC, tz}
+	idx := 5
+	if godownID != nil {
+		where = append(where, fmt.Sprintf("st.godown_id = $%d", idx))
+		args = append(args, *godownID)
+		idx++
+	}
+	if personID != nil {
+		where = append(where, fmt.Sprintf("st.issued_to_id = $%d", idx))
+		args = append(args, *personID)
+		idx++
+	}
+	if itemID != nil {
+		where = append(where, fmt.Sprintf("st.item_id = $%d", idx))
+		args = append(args, *itemID)
+	}
+
+	sql := fmt.Sprintf(`
+		SELECT to_char(date_trunc('%s', st.server_timestamp AT TIME ZONE $4), '%s') AS period,
+		       COUNT(*) FILTER (WHERE st.txn_type = 'issue')::int AS issue_count,
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' THEN st.quantity ELSE 0 END), 0) AS qty_issued,
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'return' THEN st.quantity ELSE 0 END), 0) AS qty_returned,
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' THEN st.quantity ELSE -st.quantity END), 0) AS net_qty,
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' THEN COALESCE(st.value, 0) ELSE -COALESCE(st.value, 0) END), 0) AS net_val
+		FROM stock_transactions st
+		WHERE %s
+		GROUP BY 1
+		ORDER BY 1 ASC
+	`, truncUnit, fmtMask, strings.Join(where, " AND "))
+
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query by person timeline: %w", err)
+	}
+	defer rows.Close()
+
+	out := []PersonPeriodRow{}
+	for rows.Next() {
+		var row PersonPeriodRow
+		if err := rows.Scan(
+			&row.Period, &row.IssueCount,
+			&row.QtyIssued, &row.QtyReturned, &row.NetQty, &row.NetValue,
 		); err != nil {
 			return nil, err
 		}
@@ -1038,13 +1112,13 @@ func (r *Repository) QueryByBatch(
 	sumRows, err := q.Query(ctx, `
 		SELECT st.batch_no, st.item_id, i.name, i.base_uom,
 		       COUNT(*)::int AS txn_count,
-		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' AND st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id) THEN st.quantity ELSE 0 END), 0) AS qty_issued,
-		       COALESCE(SUM(CASE WHEN st.txn_type = 'return' AND st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id) THEN st.quantity ELSE 0 END), 0) AS qty_returned,
-		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id)
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'issue' AND st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id) THEN st.quantity ELSE 0 END), 0) AS qty_issued,
+		       COALESCE(SUM(CASE WHEN st.txn_type = 'return' AND st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id) THEN st.quantity ELSE 0 END), 0) AS qty_returned,
+		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id)
 		                         THEN (CASE WHEN st.txn_type = 'issue' THEN st.quantity WHEN st.txn_type = 'return' THEN -st.quantity ELSE 0 END) ELSE 0 END), 0) AS net_qty,
-		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id)
+		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id)
 		                         THEN (CASE WHEN st.txn_type = 'issue' THEN COALESCE(st.value, 0) WHEN st.txn_type = 'return' THEN -COALESCE(st.value, 0) ELSE 0 END) ELSE 0 END), 0) AS net_val,
-		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id) AND st.value IS NULL
+		       COALESCE(SUM(CASE WHEN st.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id) AND st.value IS NULL
 		                         THEN (CASE WHEN st.txn_type = 'issue' THEN st.quantity WHEN st.txn_type = 'return' THEN -st.quantity ELSE 0 END) ELSE 0 END), 0) AS unpriced_qty,
 		       COUNT(DISTINCT st.issued_to_id) FILTER (WHERE st.issued_to_id IS NOT NULL)::int AS recipients_count,
 		       MIN(st.server_timestamp) AS first_issued_at,
@@ -1080,7 +1154,7 @@ func (r *Repository) QueryByBatch(
 		SELECT st.id, st.batch_no, st.godown_id, cl.name, st.item_id, i.name,
 		       st.txn_type, st.quantity, st.uom, st.value,
 		       st.issued_to_type, st.issued_to_name, st.reference_no,
-		       EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = st.company_id AND r.reversal_of = st.id) AS is_reversed,
+		       EXISTS (SELECT 1 FROM stock_transactions r WHERE r.company_id = $1 AND r.reversal_of = st.id) AS is_reversed,
 		       st.server_timestamp
 		FROM stock_transactions st
 		JOIN company_locations cl ON cl.id = st.godown_id

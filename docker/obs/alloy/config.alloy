@@ -1,0 +1,86 @@
+
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "docker_logs" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.docker_logs.rules
+  forward_to    = [loki.process.parse_json.receiver]
+}
+
+// ------------------------------------------------------------
+// Host API logs (make run-obs)
+// ------------------------------------------------------------
+
+local.file_match "api_log" {
+  path_targets = [
+    {
+      "__path__" = "/var/log/mrstore/api.log",
+      "container" = "mr-store-api",
+    },
+  ]
+}
+
+loki.source.file "api_log" {
+  targets    = local.file_match.api_log.targets
+  forward_to = [loki.process.parse_json.receiver]
+}
+
+// ------------------------------------------------------------
+// JSON log processing
+// ------------------------------------------------------------
+
+loki.process "parse_json" {
+  forward_to = [loki.write.loki.receiver]
+
+  stage.drop {
+    source     = "container"
+    expression = "(mr-store-loki|mr-store-alloy|mr-store-grafana|mr-store-prometheus)"
+  }
+
+  stage.json {
+    expressions = {
+      level       = "level",
+      msg         = "msg",
+      route       = "route",
+      status      = "status",
+      request_id  = "request_id",
+      action      = "action",
+      entity_type = "entity_type",
+      entity_id   = "entity_id",
+      company_id  = "company_id",
+      actor_kind  = "actor_kind",
+      actor_id    = "actor_id",
+      device_id   = "device_id",
+      ip_address  = "ip_address",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level = "",
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// Loki output
+// ------------------------------------------------------------
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

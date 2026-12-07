@@ -1,0 +1,111 @@
+go build ./...
+make run
+pnpm dev:web
+pnpm --filter @mr-store/web typecheck
+docker exec -it mr-store-postgres psql -U mrstore -d mrstore_dev
+pnpm --filter web build && pnpm --filter web start
+adb reverse tcp:8081 tcp:8081
+go test -race ./...
+mkdir -p logs && make obs-up
+make run-obs
+npx web-push generate-vapid-keys
+1. Queries to Search Your Logs & Metrics in Grafana
+
+A. Loki ({container="mr-store-api"}) — Search Audit Events
+
+(Uses the exact JSON fields shown in your log output; zero Postgres queries.)
+
+All audit events:
+
+Logql
+{container="mr-store-api"} | json | msg="audit_event"
+By company_id:
+
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | company_id="1"
+By action (exact or prefix/regex):
+
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | action="store_user.create"
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | action=~"stock\\..*"
+By who performed it (actor_id) or which record changed (entity_id):
+
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | actor_id="553cc785-750f-4834-99d9-f8f122108107"
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | entity_id="040e03fb-ca2d-4d2d-a4a8-3ff0ebfc1cf0"
+By entity_type (company_user, stock_transaction, company_location, etc.):
+
+Logql
+{container="mr-store-api"} | json | msg="audit_event" | entity_type="company_user"
+Free-text search anywhere in a log line (fast pre-filter before | json):
+
+Logql
+{container="mr-store-api"} |= "040e03fb" | json
+B. Loki — Search HTTP Requests, Errors & Workers
+
+All requests to a route:
+
+Logql
+{container="mr-store-api"} | json | msg="http_request" | route="/api/v1/store/users"
+Find a specific request by request_id:
+
+Logql
+{container="mr-store-api"} | json | request_id="MacBook-Pro.local/Fzfu88VKBN-000041"
+Slow requests (> 50ms):
+
+Logql
+{container="mr-store-api"} | json | msg="http_request" | duration_ms > 50
+4xx / 5xx HTTP errors:
+
+Logql
+{container="mr-store-api"} | json | msg="http_request" | status >= 400
+Warnings / errors across API + workers:
+
+Logql
+{container="mr-store-api"} | json | level=~"WARN|ERROR"
+Postgres slow queries (> 500ms) or DB errors:
+
+Logql
+{container="mr-store-postgres"} |= "duration:"
+Logql
+{container="mr-store-postgres"} |~ "ERROR|FATAL|deadlock"
+C. Prometheus — Counts & Latency Graphs
+
+Total audit events by action:
+
+Promql
+sum by (action, entity_type) (mrstore_audit_events_total)
+Audit events per minute:
+
+Promql
+sum by (action) (rate(mrstore_audit_events_total[5m])) * 60
+HTTP requests/sec by route & status:
+
+Promql
+sum by (method, route, status) (rate(mrstore_http_requests_total[1m]))
+P95 latency (ms) by route:
+
+Promql
+histogram_quantile(0.95, sum by (le, route) (rate(mrstore_http_request_duration_seconds_bucket[5m]))) * 1000
+Go DB pool active connections & wait count:
+
+Promql
+mrstore_db_pool_acquired_conns
+Promql
+mrstore_db_pool_empty_acquire_count_total
+2. Why Does It Still Use Postgres (audit_log)?
+
+Searching in Grafana / Loki / Prometheus uses zero Postgres queries—all the queries above read only from Loki and Prometheus.
+
+Postgres (audit_log) is kept on the write path for 4 reasons Loki cannot replace:
+
+ACID Transaction Guarantee: s.audit.Log(ctx, tx, ...) runs inside the same DB transaction as CreateEmployee, Reverse, etc. If the DB transaction fails or rolls back, no fake audit row is created; if it commits, the audit trail is guaranteed to exist.
+Full before_json / after_json Diffs Without PII in Logs: Postgres stores the exact before/after snapshots for legal compliance and dispute resolution, while Loki only gets lightweight metadata (action, entity_id, actor_id) so sensitive diffs aren't duplicated into log files.
+Immutability & Long Retention: audit_log has DB triggers (prevent_audit_mutation) blocking UPDATE/DELETE and keeps multi-year history (audit_log_2025–2028), whereas Loki/Prometheus logs are rotated/expired on short retention (e.g. 15–30 days).
+Platform Admin UI: Your /api/v1/platform audit endpoints query audit_log in Postgres directly when an admin opens the audit trail screen with full before_json/after_json diffs.
+In short:
+
+Loki + Prometheus = fast operational search, live monitoring, alerts, and latency graphs (0 DB load).
+Postgres audit_log = tamper-proof compliance record and full before/after diff lookup in your Admin UI.

@@ -295,3 +295,16 @@ func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
 		NextCursor:  nextCursor,
 	})
 }
+func (h *Handler) RemoveGodownItem(w http.ResponseWriter, r *http.Request) {
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	id, ok := h.UUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	if err := h.svc.RemoveGodownItem(r.Context(), lc.LocationID, id, actor, h.ClientIP(r), h.UserAgent(r)); err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, map[string]any{"removed": true})
+}

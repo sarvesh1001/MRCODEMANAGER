@@ -35,6 +35,8 @@ type StockTransaction struct {
 	IssuedToType    *string    `json:"issued_to_type,omitempty"`
 	IssuedToID      *uuid.UUID `json:"issued_to_id,omitempty"`
 	IssuedToName    *string    `json:"issued_to_name,omitempty"`
+	CostCenterID    *uuid.UUID `json:"cost_center_id,omitempty"`
+	CostCenterName  *string    `json:"cost_center_name,omitempty"`
 	ReasonCode      *string    `json:"reason_code,omitempty"`
 	BatchNo         *string    `json:"batch_no,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`

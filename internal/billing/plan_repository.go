@@ -11,8 +11,6 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/db"
 )
 
-// PlanRepository is read-only. Plans are curated by ops via direct SQL (or a
-// future admin endpoint). The app only reads them.
 type PlanRepository struct {
 	client *db.Client
 }
@@ -24,7 +22,7 @@ func NewPlanRepository(client *db.Client) *PlanRepository {
 func (r *PlanRepository) Client() *db.Client { return r.client }
 
 const planSelectCols = `
-	code, name, description,
+	code, name, description, pricing_model,
 	price_monthly_inr, price_yearly_inr,
 	max_users, max_locations, max_items,
 	trial_days, features, is_public, display_order, is_active,
@@ -37,7 +35,6 @@ func (r *PlanRepository) GetByCode(ctx context.Context, q db.DBTX, code PlanCode
 	return scanPlan(row)
 }
 
-// ListPublic returns plans for the pricing page — is_public=true, is_active=true.
 func (r *PlanRepository) ListPublic(ctx context.Context, q db.DBTX) ([]*Plan, error) {
 	rows, err := q.Query(ctx, `
 		SELECT `+planSelectCols+` FROM plans
@@ -60,8 +57,6 @@ func (r *PlanRepository) ListPublic(ctx context.Context, q db.DBTX) ([]*Plan, er
 	return out, rows.Err()
 }
 
-// ListAll returns every plan, including retired and hidden (enterprise) ones.
-// Used by admin UI and downgrade-preview to validate any plan code.
 func (r *PlanRepository) ListAll(ctx context.Context, q db.DBTX) ([]*Plan, error) {
 	rows, err := q.Query(ctx, `
 		SELECT `+planSelectCols+` FROM plans
@@ -91,7 +86,7 @@ func scanPlan(row interface{ Scan(...any) error }) (*Plan, error) {
 		p                           Plan
 	)
 	err := row.Scan(
-		&codeStr, &p.Name, &desc,
+		&codeStr, &p.Name, &desc, &p.PricingModel,
 		&p.PriceMonthlyINR, &p.PriceYearlyINR,
 		&p.MaxUsers, &p.MaxLocations, &p.MaxItems,
 		&p.TrialDays, &featuresJSON, &p.IsPublic, &p.DisplayOrder, &p.IsActive,
