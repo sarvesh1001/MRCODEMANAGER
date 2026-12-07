@@ -1,0 +1,173 @@
+name: mr-store-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mr-store-postgres
+    restart: unless-stopped
+    shm_size: 1gb
+    logging: *default-logging
+    # NO ports: section — Postgres is strictly internal to mr-store-net
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      MBISON_DB_NAME: ${MBISON_DB_NAME:-}
+      MBISON_DB_USER: ${MBISON_DB_USER:-}
+      MBISON_DB_PASSWORD: ${MBISON_DB_PASSWORD:-}
+    volumes:
+      - mr_store_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+      - ./docker/postgres/01-mbison.sh:/docker-entrypoint-initdb.d/01-mbison.sh:ro
+    command: >
+      postgres
+      -c max_connections=${PG_MAX_CONNECTIONS:-300}
+      -c shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c work_mem=${PG_WORK_MEM:-16MB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+      -c wal_buffers=16MB
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c log_min_duration_statement=500
+      -c statement_timeout=30000
+      -c idle_in_transaction_session_timeout=60000
+      -c autovacuum_naptime=15s
+      -c autovacuum_vacuum_scale_factor=0.05
+      -c autovacuum_analyze_scale_factor=0.02
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    networks:
+      - mr-store-net
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p0
+    container_name: mr-store-pgbouncer
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # NO ports: section — PgBouncer is strictly internal to mr-store-net
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_NAME: ${POSTGRES_DB}
+      LISTEN_PORT: "6432"
+      STATS_USERS: ${POSTGRES_USER}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "${PGBOUNCER_MAX_CLIENT_CONN:-2000}"
+      DEFAULT_POOL_SIZE: "${PGBOUNCER_DEFAULT_POOL_SIZE:-50}"
+      RESERVE_POOL_SIZE: "${PGBOUNCER_RESERVE_POOL_SIZE:-10}"
+      RESERVE_POOL_TIMEOUT: "3"
+      MAX_PREPARED_STATEMENTS: "200"
+      SERVER_LIFETIME: "3600"
+      SERVER_IDLE_TIMEOUT: "600"
+      AUTH_TYPE: plain
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options,statement_timeout
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6432 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    networks:
+      - mr-store-net
+
+  migrate:
+    image: migrate/migrate:v4.18.2
+    container_name: mr-store-migrate
+    logging: *default-logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      - "up"
+    restart: "no"
+    networks:
+      - mr-store-net
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mr-store-api
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      APP_ENV: production
+      HTTP_ADDR: ":8080"
+      LOG_FORMAT: json
+      DB_HOST: pgbouncer
+      DB_PORT: "6432"
+      DB_SSLMODE: disable
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - mr-store-net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: mr-store-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - mr_store_caddy_data:/data
+      - mr_store_caddy_config:/config
+    networks:
+      - mr-store-net
+
+volumes:
+  mr_store_pgdata:
+    name: mr_store_pgdata
+  mr_store_caddy_data:
+    name: mr_store_caddy_data
+  mr_store_caddy_config:
+    name: mr_store_caddy_config
+
+networks:
+  mr-store-net:
+    name: mr-store-net
+    driver: bridge

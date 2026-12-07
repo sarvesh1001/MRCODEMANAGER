@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.*
+.DS_Store
+bin/
+dist/
+logs/
+tmp/
+*.txt
+*.log
+*.test
+*.out
+coverage.html

@@ -1,0 +1,20 @@
+api.yourdomain.in {
+    encode zstd gzip
+
+    # Block Prometheus metrics from public internet
+    @metrics path /metrics
+    respond @metrics 403
+
+    # When proxied through Cloudflare, forward the real visitor IP
+    @cf header CF-Connecting-IP *
+    handle @cf {
+        reverse_proxy api:8080 {
+            header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+        }
+    }
+
+    # Fallback when testing direct / DNS-only (grey cloud)
+    handle {
+        reverse_proxy api:8080
+    }
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ -n "${MBISON_DB_USER:-}" ] && [ -n "${MBISON_DB_PASSWORD:-}" ] && [ -n "${MBISON_DB_NAME:-}" ]; then
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+    CREATE USER ${MBISON_DB_USER} WITH PASSWORD '${MBISON_DB_PASSWORD}';
+    CREATE DATABASE ${MBISON_DB_NAME} OWNER ${MBISON_DB_USER};
+EOSQL
+
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${MBISON_DB_NAME}" <<-EOSQL
+    CREATE EXTENSION IF NOT EXISTS pgcrypto;
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+EOSQL
+fi

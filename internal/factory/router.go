@@ -13,6 +13,7 @@ import (
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
 	"github.com/bhavikachhabra/mr-store-manager/internal/idempotency"
+	"github.com/bhavikachhabra/mr-store-manager/internal/obs"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/approvals"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/catalog"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/ledger"
@@ -25,13 +26,18 @@ import (
 
 func buildRouter(f *Factory) chi.Router {
 	r := chi.NewRouter()
-	r.Use(corsMiddleware)
+	m := f.Metrics()
+
+	r.Use(corsMiddleware(f.Config().Security.CORSOrigins, f.Config().Env == "production"))
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
+	r.Use(middleware.RealIP) // must stay BEFORE rate-limit middleware
+	r.Use(m.Middleware)
+	r.Use(obs.RequestLogger(f.Logger()))
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(30 * time.Second))
 	r.Use(idempotency.Middleware)
+
+	r.Handle("/metrics", obs.MetricsAuth(f.Config().MetricsToken, m.Handler()))
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -57,6 +63,15 @@ func buildRouter(f *Factory) chi.Router {
 	})
 
 	r.Route("/api/v1", func(r chi.Router) {
+		// --- Rate limiting (router-level; runs before every handler) ---
+		globalLimiter := newRPSLimiter(f.Config().RateLimiting.GlobalRPS)
+		authLimiter := newWindowLimiter(
+			f.Config().RateLimiting.MPINVerifyPerMinute,
+			time.Minute,
+		)
+		r.Use(globalLimiter.Middleware)
+		r.Use(authStrictRateLimitMiddleware(authLimiter))
+
 		authn := auth.NewChainAuthenticator(
 			auth.NewJWTAuthenticator(f.JWTService(), f.SessionService()),
 			auth.NewDevAuthenticator(f.Config().Env, f.BootstrapAdminID(), f.Logger()),
@@ -105,43 +120,58 @@ func buildRouter(f *Factory) chi.Router {
 	return r
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
-	allowedRaw := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+func corsMiddleware(configured []string, isProd bool) func(http.Handler) http.Handler {
 	var allowed []string
-	if allowedRaw != "" && allowedRaw != "*" {
-		for _, o := range strings.Split(allowedRaw, ",") {
-			if trimmed := strings.TrimSpace(o); trimmed != "" {
-				allowed = append(allowed, trimmed)
+	for _, o := range configured {
+		if trimmed := strings.TrimSpace(o); trimmed != "" && trimmed != "*" {
+			allowed = append(allowed, trimmed)
+		}
+	}
+	// Backwards compatibility if CORS_ALLOWED_ORIGINS is set and CORS_ORIGINS wasn't
+	if len(allowed) == 0 {
+		if raw := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); raw != "" && raw != "*" {
+			for _, o := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(o); trimmed != "" && trimmed != "*" {
+					allowed = append(allowed, trimmed)
+				}
 			}
 		}
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			if len(allowed) == 0 {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-			} else {
-				for _, a := range allowed {
-					if a == origin {
-						w.Header().Set("Access-Control-Allow-Origin", origin)
-						break
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				w.Header().Add("Vary", "Origin")
+
+				originAllowed := false
+				if len(allowed) == 0 {
+					originAllowed = !isProd
+				} else {
+					for _, a := range allowed {
+						if a == origin {
+							originAllowed = true
+							break
+						}
 					}
 				}
+
+				if originAllowed {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-Device-ID, X-Location-ID, X-Idempotency-Key")
+					w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Location")
+					w.Header().Set("Access-Control-Max-Age", "86400")
+				}
 			}
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-Device-ID, X-Location-ID, X-Idempotency-Key")
-			w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Location")
-			w.Header().Set("Access-Control-Max-Age", "86400")
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
