@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
+	"fmt"
 	"github.com/google/uuid"
 
 	"github.com/bhavikachhabra/mr-store-manager/internal/auth"
@@ -356,4 +356,29 @@ func (h *Handler) SearchStockItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Success(w, items)
+}
+
+func (h *Handler) DownloadBalancesPDF(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		id := lc.LocationID
+		godownPtr = &id
+	}
+	search := h.QueryString(r, "q", "")
+	lowOnly := r.URL.Query().Get("low_only") == "true"
+
+	pdfBytes, filename, err := h.svc.GenerateBalancesPDF(r.Context(), actor, godownPtr, search, lowOnly)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(pdfBytes)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
 }

@@ -34,6 +34,8 @@ func RegisterRoutes(r chi.Router, h *Handler, locChecker auth.LocationAccessChec
 			Get("/exports/{jobID}", h.GetLedgerExport)
 		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
 			Get("/exports/{jobID}/download", h.DownloadLedgerExport)
+		r.With(auth.RequirePermission(auth.PermStoreItemView)).
+			Get("/balance/pdf", h.DownloadBalancesPDF)
 
 		r.With(auth.RequireAnyPermission(auth.PermStoreAdjustmentCreate, auth.PermStoreReceiveCreate)).
 			Post("/opening", h.Opening)

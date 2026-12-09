@@ -1358,3 +1358,51 @@ func CanSeePrices(roleName string) bool {
 	}
 	return false
 }
+
+
+func (s *Service) GenerateBalancesPDF(ctx context.Context, actor auth.Actor, godownID *int64, search string, lowOnly bool) ([]byte, string, error) {
+	trimmedSearch := strings.TrimSpace(search)
+	rows, err := s.repo.ListBalances(ctx, s.db.DBTX(), actor.CompanyID, godownID, trimmedSearch, lowOnly)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var companyName string
+	_ = s.db.DBTX().QueryRow(ctx, `SELECT name FROM companies WHERE id = $1`, actor.CompanyID).Scan(&companyName)
+
+	godownLabel := "All Godowns"
+	if godownID != nil && *godownID > 0 {
+		var gName string
+		if err := s.db.DBTX().QueryRow(ctx, `SELECT name FROM company_locations WHERE company_id = $1 AND id = $2`, actor.CompanyID, *godownID).Scan(&gName); err == nil && gName != "" {
+			godownLabel = gName
+		}
+	}
+
+	var filters []string
+	if lowOnly {
+		filters = append(filters, "Low Stock Only")
+	} else {
+		filters = append(filters, "All Stock Items")
+	}
+	if trimmedSearch != "" {
+		filters = append(filters, "Search: "+trimmedSearch)
+	}
+
+	loc := s.companyLocation(ctx, actor.CompanyID)
+	now := time.Now().UTC()
+
+	pdfBytes, err := renderBalancesPDF(rows, balancesPDFMeta{
+		CompanyName:   companyName,
+		GodownLabel:   godownLabel,
+		FilterSummary: strings.Join(filters, " | "),
+		GeneratedAt:   now,
+		Timezone:      loc,
+		IncludePrices: CanSeePrices(actor.RoleName),
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	filename := fmt.Sprintf("current-stock-%s.pdf", now.In(loc).Format("2006-01-02"))
+	return pdfBytes, filename, nil
+}

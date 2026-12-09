@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -246,4 +247,166 @@ func pdfTrunc(s string, maxChars int) string {
 		return string(runes[:maxChars])
 	}
 	return string(runes[:maxChars-2]) + ".."
+}
+
+type balancesPDFMeta struct {
+	CompanyName   string
+	GodownLabel   string
+	FilterSummary string
+	GeneratedAt   time.Time
+	Timezone      *time.Location
+	IncludePrices bool
+}
+
+func renderBalancesPDF(rows []*StockBalance, meta balancesPDFMeta) ([]byte, error) {
+	pdf := fpdf.New("L", "mm", "A4", "")
+	pdf.SetMargins(10, 12, 10)
+	pdf.SetAutoPageBreak(true, 14)
+	pdf.AliasNbPages("")
+
+	var totalValue float64
+	lowCount := 0
+	for _, b := range rows {
+		totalValue += b.ValueOnHand
+		if b.IsLowStock {
+			lowCount++
+		}
+	}
+
+	drawTableHeader := func() {
+		pdf.SetFillColor(241, 245, 249)
+		pdf.SetTextColor(30, 41, 59)
+		pdf.SetDrawColor(203, 213, 225)
+		pdf.SetFont("Helvetica", "B", 8)
+
+		if meta.IncludePrices {
+			headers := []struct {
+				w float64
+				t string
+				a string
+			}{
+				{38, "Godown", "L"},
+				{96, "Item", "L"},
+				{34, "QR Token", "L"},
+				{30, "Qty On Hand", "R"},
+				{25, "Reorder Pt", "R"},
+				{32, "Value (Rs.)", "R"},
+				{22, "Status", "C"},
+			}
+			for _, h := range headers {
+				pdf.CellFormat(h.w, 6.5, h.t, "1", 0, h.a, true, 0, "")
+			}
+		} else {
+			headers := []struct {
+				w float64
+				t string
+				a string
+			}{
+				{45, "Godown", "L"},
+				{112, "Item", "L"},
+				{38, "QR Token", "L"},
+				{32, "Qty On Hand", "R"},
+				{26, "Reorder Pt", "R"},
+				{24, "Status", "C"},
+			}
+			for _, h := range headers {
+				pdf.CellFormat(h.w, 6.5, h.t, "1", 0, h.a, true, 0, "")
+			}
+		}
+		pdf.Ln(-1)
+	}
+
+	pdf.SetHeaderFunc(func() {
+		pdf.SetFont("Helvetica", "B", 13)
+		pdf.SetTextColor(15, 23, 42)
+		title := "Current Stock Balance Report"
+		if meta.CompanyName != "" {
+			title = pdfClean(meta.CompanyName) + " - Current Stock Items"
+		}
+		pdf.CellFormat(185, 6.5, title, "", 0, "L", false, 0, "")
+
+		pdf.SetFont("Helvetica", "", 8.5)
+		pdf.SetTextColor(71, 85, 105)
+		pdf.CellFormat(92, 6.5, "Generated: "+meta.GeneratedAt.In(meta.Timezone).Format("02 Jan 2006 15:04"), "", 1, "R", false, 0, "")
+
+		pdf.SetFont("Helvetica", "", 8.5)
+		pdf.CellFormat(150, 5, "Godown: "+pdfClean(meta.GodownLabel), "", 0, "L", false, 0, "")
+		pdf.CellFormat(127, 5, "Filter: "+pdfClean(meta.FilterSummary), "", 1, "R", false, 0, "")
+		pdf.Ln(2)
+		drawTableHeader()
+	})
+
+	pdf.SetFooterFunc(func() {
+		pdf.SetY(-11)
+		pdf.SetFont("Helvetica", "I", 8)
+		pdf.SetTextColor(100, 116, 139)
+		summary := fmt.Sprintf("Total Items: %d  |  Low Stock: %d", len(rows), lowCount)
+		if meta.IncludePrices {
+			summary += fmt.Sprintf("  |  Total Value: Rs.%.2f", totalValue)
+		}
+		pdf.CellFormat(190, 5, summary, "", 0, "L", false, 0, "")
+		pdf.CellFormat(87, 5, fmt.Sprintf("Page %d of {nb}", pdf.PageNo()), "", 0, "R", false, 0, "")
+	})
+
+	pdf.AddPage()
+
+	if len(rows) == 0 {
+		pdf.SetFont("Helvetica", "", 10)
+		pdf.SetTextColor(100, 116, 139)
+		pdf.CellFormat(277, 14, "No stock items found for the selected filter.", "1", 1, "C", false, 0, "")
+	} else {
+		pdf.SetFont("Helvetica", "", 8)
+		pdf.SetDrawColor(226, 232, 240)
+
+		for idx, b := range rows {
+			fill := idx%2 == 1
+			if fill {
+				pdf.SetFillColor(248, 250, 252)
+			} else {
+				pdf.SetFillColor(255, 255, 255)
+			}
+			pdf.SetTextColor(15, 23, 42)
+
+			qtyText := fmt.Sprintf("%.4g %s", b.QtyOnHand, b.BaseUOM)
+			reorderText := fmt.Sprintf("%.4g", b.ReorderPoint)
+			statusText := "OK"
+			if b.IsLowStock {
+				statusText = "LOW"
+			}
+
+			if meta.IncludePrices {
+				valText := fmt.Sprintf("Rs.%.2f", b.ValueOnHand)
+				pdf.CellFormat(38, 6, pdfTrunc(b.GodownName, 23), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(96, 6, pdfTrunc(b.ItemName, 60), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(34, 6, pdfTrunc(b.QRToken, 20), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(30, 6, pdfTrunc(qtyText, 18), "1", 0, "R", fill, 0, "")
+				pdf.CellFormat(25, 6, pdfTrunc(reorderText, 14), "1", 0, "R", fill, 0, "")
+				pdf.CellFormat(32, 6, pdfTrunc(valText, 18), "1", 0, "R", fill, 0, "")
+				if b.IsLowStock {
+					pdf.SetTextColor(185, 28, 28)
+				} else {
+					pdf.SetTextColor(4, 120, 87)
+				}
+				pdf.CellFormat(22, 6, statusText, "1", 1, "C", fill, 0, "")
+			} else {
+				pdf.CellFormat(45, 6, pdfTrunc(b.GodownName, 28), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(112, 6, pdfTrunc(b.ItemName, 70), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(38, 6, pdfTrunc(b.QRToken, 22), "1", 0, "L", fill, 0, "")
+				pdf.CellFormat(32, 6, pdfTrunc(qtyText, 18), "1", 0, "R", fill, 0, "")
+				pdf.CellFormat(26, 6, pdfTrunc(reorderText, 14), "1", 0, "R", fill, 0, "")
+				if b.IsLowStock {
+					pdf.SetTextColor(185, 28, 28)
+				} else {
+					pdf.SetTextColor(4, 120, 87)
+				}
+				pdf.CellFormat(24, 6, statusText, "1", 1, "C", fill, 0, "")
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := pdf.Output(&buf); err != nil {
+		return nil, fmt.Errorf("render balances pdf: %w", err)
+	}
+	return buf.Bytes(), nil
 }
