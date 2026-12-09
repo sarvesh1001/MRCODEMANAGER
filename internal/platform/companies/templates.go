@@ -1,4 +1,3 @@
-
 package companies
 
 // RoleTemplate defines a built-in role every company receives at onboarding.
@@ -93,13 +92,13 @@ func DefaultRoles() []RoleTemplate {
 		{
 			Name:        "storekeeper",
 			Level:       900,
-			Description: "Day-to-day store operations — three buttons",
+			Description: "Day-to-day store operations — issue, receive, return, view lines & ledger",
 			Permissions: []string{
-				"store.issue.create", "store.issue.view_own",
+				"store.issue.create", "store.issue.view_own", "store.issue.view_all",
 				"store.receive.create", "store.return.create",
 				"store.count.create", "store.count.view_own",
 				"store.item.view", "store.category.view",
-				"store.godown.view",
+				"store.godown.view", "store.department.view",
 			},
 		},
 		{

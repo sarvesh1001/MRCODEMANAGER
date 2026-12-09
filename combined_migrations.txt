@@ -9,6 +9,10 @@ go test -race ./...
 mkdir -p logs && make obs-up
 make run-obs
 npx web-push generate-vapid-keys
+
+
+chmod 400 ~/Downloads/ssh-key-2026-12-07-4.key
+ssh -i ~/Downloads/ssh-key-2026-12-07-4.key ubuntu@137.23.34.243
 1. Queries to Search Your Logs & Metrics in Grafana
 
 A. Loki ({container="mr-store-api"}) — Search Audit Events

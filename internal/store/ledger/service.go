@@ -34,9 +34,9 @@ type Service struct {
 	audit        *audit.Service
 	hook         StockEventHook
 	approvalHook ApprovalHook
+	exportWakeup func()
 	log          *slog.Logger
 }
-
 func NewService(dbClient *db.Client, repo *Repository, auditSvc *audit.Service, log *slog.Logger) *Service {
 	return &Service{db: dbClient, repo: repo, audit: auditSvc, log: log}
 }
@@ -1176,9 +1176,49 @@ func (s *Service) ListTransactions(ctx context.Context, actor auth.Actor, f List
 		}
 		f.OwnPersonID = pid
 	}
-	return s.repo.ListTransactions(ctx, s.db.DBTX(), actor.CompanyID, f)
+	items, total, hasNext, err := s.repo.ListTransactions(ctx, s.db.DBTX(), actor.CompanyID, f)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if !CanSeePrices(actor.RoleName) {
+		for _, it := range items {
+			it.Rate = nil
+			it.Value = nil
+		}
+	}
+	return items, total, hasNext, nil
 }
 
+func (s *Service) GetTransactionDetail(ctx context.Context, actor auth.Actor, godownID *int64, txnID uuid.UUID) (*TransactionDetail, error) {
+	canSeePrices := CanSeePrices(actor.RoleName)
+	detail, err := s.repo.GetTransactionDetail(ctx, s.db.DBTX(), actor.CompanyID, txnID, canSeePrices)
+	if err != nil {
+		return nil, err
+	}
+	if godownID != nil && *godownID > 0 && detail.Transaction.GodownID != *godownID {
+		return nil, ErrTransactionNotFound
+	}
+	if !actor.Mask.Has(auth.PermStoreIssueViewAll) {
+		isCreator := detail.Transaction.UserID == actor.UserID
+		isRecipient := detail.Transaction.IssuedToType != nil &&
+			*detail.Transaction.IssuedToType == "person" &&
+			detail.Transaction.IssuedToID != nil &&
+			*detail.Transaction.IssuedToID == actor.UserID
+		if !isCreator && !isRecipient {
+			return nil, ErrTransactionNotFound
+		}
+	}
+	if !canSeePrices {
+		detail.Transaction.Rate = nil
+		detail.Transaction.Value = nil
+	}
+	return detail, nil
+}
+
+func (s *Service) SearchStockItems(ctx context.Context, companyID int64, f StockItemSearchFilter) ([]*StockItemSearchResult, error) {
+	f.Search = strings.TrimSpace(f.Search)
+	return s.repo.SearchStockItems(ctx, s.db.DBTX(), companyID, f)
+}
 func convertToBaseQty(qty float64, uom string, item *ItemMeta) (float64, string, error) {
 	u := strings.ToLower(strings.TrimSpace(uom))
 	if u == "" || u == item.BaseUOM {
@@ -1311,3 +1351,10 @@ func (s *Service) RemoveGodownItem(ctx context.Context, godownID int64, itemID u
 }
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
+func CanSeePrices(roleName string) bool {
+	switch strings.ToLower(strings.TrimSpace(roleName)) {
+	case "owner", "admin", "supervisor":
+		return true
+	}
+	return false
+}

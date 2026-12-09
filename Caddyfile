@@ -1,17 +1,43 @@
-:80 {
+www.mbisontechnologies.com {
+    redir https://mbisontechnologies.com{uri} permanent
+}
+
+mbisontechnologies.com {
+    encode zstd gzip
+
+    @cf header CF-Connecting-IP *
+    handle /api/v1/* {
+        handle @cf {
+            reverse_proxy mbison-api:8085 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
+        }
+        reverse_proxy mbison-api:8085
+    }
+
+    handle {
+        reverse_proxy mbison-web:3002
+    }
+}
+
+store.mbisontechnologies.com {
     encode zstd gzip
 
     @metrics path /metrics
     respond @metrics 403
 
-    @cf header CF-Connecting-IP *
-    handle @cf {
-        reverse_proxy api:8080 {
-            header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+    @api path /api/v1/* /healthz /readyz
+    handle @api {
+        @cf header CF-Connecting-IP *
+        handle @cf {
+            reverse_proxy api:8080 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
         }
+        reverse_proxy api:8080
     }
 
     handle {
-        reverse_proxy api:8080
+        reverse_proxy mr-store-web:3000
     }
 }

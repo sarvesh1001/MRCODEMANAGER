@@ -3,6 +3,7 @@ package housekeeping
 import (
 	"context"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -88,13 +89,15 @@ func (w *CleanupWorker) RunOnce(ctx context.Context) {
 		batchesDeleted := w.pruneOldSyncBatches(ctx, tx)
 		sessionsDeleted := w.pruneOldDeviceSessions(ctx, tx)
 		notifsDeleted := w.pruneOldReadNotifications(ctx, tx)
+		exportsDeleted := w.pruneExpiredLedgerExports(ctx, tx)
 
-		if idemDeleted > 0 || batchesDeleted > 0 || sessionsDeleted > 0 || notifsDeleted > 0 {
+		if idemDeleted > 0 || batchesDeleted > 0 || sessionsDeleted > 0 || notifsDeleted > 0 || exportsDeleted > 0 {
 			w.log.Info("cleanup completed",
 				"idempotency_keys_deleted", idemDeleted,
 				"sync_batches_deleted", batchesDeleted,
 				"device_sessions_deleted", sessionsDeleted,
 				"notifications_deleted", notifsDeleted,
+				"exports_cleaned", exportsDeleted,
 			)
 		}
 	})
@@ -105,12 +108,14 @@ func (w *CleanupWorker) runDailyWithAdvisoryLock(ctx context.Context) {
 		batchesDeleted := w.pruneOldSyncBatches(ctx, tx)
 		sessionsDeleted := w.pruneOldDeviceSessions(ctx, tx)
 		notifsDeleted := w.pruneOldReadNotifications(ctx, tx)
+		exportsDeleted := w.pruneExpiredLedgerExports(ctx, tx)
 
-		if batchesDeleted > 0 || sessionsDeleted > 0 || notifsDeleted > 0 {
+		if batchesDeleted > 0 || sessionsDeleted > 0 || notifsDeleted > 0 || exportsDeleted > 0 {
 			w.log.Info("daily cleanup completed",
 				"sync_batches_deleted", batchesDeleted,
 				"device_sessions_deleted", sessionsDeleted,
 				"notifications_deleted", notifsDeleted,
+				"exports_cleaned", exportsDeleted,
 			)
 		}
 	})
@@ -252,4 +257,55 @@ func (w *CleanupWorker) pruneOldSyncBatches(ctx context.Context, q db.DBTX) int6
 		}
 	}
 	return total
+}
+
+func (w *CleanupWorker) pruneExpiredLedgerExports(ctx context.Context, q db.DBTX) int64 {
+	rows, err := q.Query(ctx, `
+		SELECT id, file_path
+		FROM ledger_export_jobs
+		WHERE status = 'ready' AND expires_at IS NOT NULL AND expires_at < now()
+		LIMIT 200
+	`)
+	if err == nil {
+		type expRow struct {
+			id   string
+			path *string
+		}
+		var expired []expRow
+		for rows.Next() {
+			var er expRow
+			if scanErr := rows.Scan(&er.id, &er.path); scanErr == nil {
+				expired = append(expired, er)
+			}
+		}
+		rows.Close()
+
+		for _, er := range expired {
+			if er.path != nil && *er.path != "" {
+				_ = os.Remove(*er.path)
+			}
+			_, _ = q.Exec(ctx, `
+				UPDATE ledger_export_jobs
+				SET status = 'expired', file_path = NULL, updated_at = now()
+				WHERE id = $1
+			`, er.id)
+		}
+	}
+
+	tag, err := q.Exec(ctx, `
+		DELETE FROM ledger_export_jobs
+		WHERE id IN (
+			SELECT id FROM ledger_export_jobs
+			WHERE status IN ('downloaded', 'expired', 'failed')
+			  AND created_at < now() - INTERVAL '7 days'
+			LIMIT 500
+		)
+	`)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.log.Error("cleanup ledger_export_jobs failed", "err", err)
+		}
+		return 0
+	}
+	return tag.RowsAffected()
 }

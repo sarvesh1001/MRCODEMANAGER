@@ -22,6 +22,18 @@ func RegisterRoutes(r chi.Router, h *Handler, locChecker auth.LocationAccessChec
 			Get("/transactions", h.ListTransactions)
 		r.With(auth.RequireAnyPermission(auth.PermStoreReorderManage, auth.PermStoreAdjustmentCreate)).
 			Delete("/balance/{id}", h.RemoveGodownItem)
+		r.With(auth.RequirePermission(auth.PermStoreItemView)).
+			Get("/items-search", h.SearchStockItems)
+		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
+			Get("/transactions/{id}", h.GetTransaction)
+			r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
+			Post("/exports", h.CreateLedgerExport)
+		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
+			Get("/exports", h.ListLedgerExports)
+		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
+			Get("/exports/{jobID}", h.GetLedgerExport)
+		r.With(auth.RequireAnyPermission(auth.PermStoreIssueViewAll, auth.PermStoreIssueViewOwn)).
+			Get("/exports/{jobID}/download", h.DownloadLedgerExport)
 
 		r.With(auth.RequireAnyPermission(auth.PermStoreAdjustmentCreate, auth.PermStoreReceiveCreate)).
 			Post("/opening", h.Opening)

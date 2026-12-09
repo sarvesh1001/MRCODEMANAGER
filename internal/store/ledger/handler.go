@@ -256,17 +256,19 @@ func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	f := ListTransactionsFilter{
-		GodownID: godownPtr,
-		ItemID:   h.QueryUUIDPtr(r, "item_id"),
-		TxnType:  h.QueryString(r, "txn_type", ""),
-		BatchNo:  h.QueryString(r, "batch_no", ""),
-		Search:   h.QueryString(r, "q", ""),
-		From:     fromPtr,
-		To:       toPtr,
-		CursorTS: cursorTS,
-		CursorID: cursorID,
-		Limit:    limit,
-		Offset:   offset,
+		GodownID:          godownPtr,
+		ItemID:            h.QueryUUIDPtr(r, "item_id"),
+		FilterActorUserID: h.QueryUUIDPtr(r, "actor_user_id"),
+		FilterIssuedToID:  h.QueryUUIDPtr(r, "issued_to_id"),
+		TxnType:           h.QueryString(r, "txn_type", ""),
+		BatchNo:           h.QueryString(r, "batch_no", ""),
+		Search:            h.QueryString(r, "q", ""),
+		From:              fromPtr,
+		To:                toPtr,
+		CursorTS:          cursorTS,
+		CursorID:          cursorID,
+		Limit:             limit,
+		Offset:            offset,
 	}
 	items, total, hasNext, err := h.svc.ListTransactions(r.Context(), actor, f)
 	if err != nil {
@@ -307,4 +309,51 @@ func (h *Handler) RemoveGodownItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Success(w, map[string]any{"removed": true})
+}
+func (h *Handler) GetTransaction(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.UUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		gid := lc.LocationID
+		godownPtr = &gid
+	}
+	detail, err := h.svc.GetTransactionDetail(r.Context(), actor, godownPtr, id)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, detail)
+}
+
+func (h *Handler) SearchStockItems(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	lc, _ := auth.LocationContextFromContext(r.Context())
+	var godownPtr *int64
+	if lc.Mode == auth.LocationModeSingle && lc.LocationID > 0 {
+		gid := lc.LocationID
+		godownPtr = &gid
+	}
+	limit := h.QueryInt(r, "limit", 5)
+	if limit <= 0 || limit > 5 {
+		limit = 5
+	}
+	inStockOnly := r.URL.Query().Get("in_stock_only") == "true"
+
+	items, err := h.svc.SearchStockItems(r.Context(), actor.CompanyID, StockItemSearchFilter{
+		GodownID:    godownPtr,
+		CategoryID:  h.QueryUUIDPtr(r, "category_id"),
+		Search:      h.QueryString(r, "q", ""),
+		InStockOnly: inStockOnly,
+		Limit:       limit,
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
 }

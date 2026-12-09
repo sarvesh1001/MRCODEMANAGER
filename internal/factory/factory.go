@@ -92,6 +92,8 @@ type Factory struct {
 	cleanupWorker   *housekeeping.CleanupWorker
 	bulkWorker      *store.BulkSetupWorker
 
+	ledgerExportWorker *ledger.ExportWorker
+
 	companyRepo        *companies.Repository
 	companySvc         *companies.Service
 	companyHdlr        *companies.Handler
@@ -169,7 +171,7 @@ func verifySchema(ctx context.Context, c *db.Client) error {
 		"notifications", "notification_deliveries", "approval_requests",
 		"stock_take_sessions", "stock_take_lines", "output_entries",
 		"sync_batches", "sync_batch_items",
-		"bulk_setup_jobs",
+		"bulk_setup_jobs", "ledger_export_jobs",
 		"plans", "subscriptions", "subscription_events",
 		"subscription_invoices", "subscription_invoice_items",
 		"payments", "refunds", "coupons", "coupon_redemptions",
@@ -330,6 +332,9 @@ func (f *Factory) StartExpiryWorker() {
 
 		f.bulkWorker = f.BulkSetupWorker()
 		f.bulkWorker.Start(ctx)
+
+		f.ledgerExportWorker = f.LedgerExportWorker()
+		f.ledgerExportWorker.Start(ctx)
 	})
 }
 
@@ -352,6 +357,9 @@ func (f *Factory) Close() {
 		}
 		if f.bulkWorker != nil {
 			f.bulkWorker.Stop()
+		}
+		if f.ledgerExportWorker != nil {
+			f.ledgerExportWorker.Stop()
 		}
 		f.db.Close()
 	})
@@ -712,6 +720,13 @@ func (f *Factory) LedgerHandler() *ledger.Handler {
 		f.ledgerHdlr = ledger.NewHandler(f.LedgerService())
 	}
 	return f.ledgerHdlr
+}
+
+func (f *Factory) LedgerExportWorker() *ledger.ExportWorker {
+	if f.ledgerExportWorker == nil {
+		f.ledgerExportWorker = ledger.NewExportWorker(f.db, f.LedgerService(), f.log)
+	}
+	return f.ledgerExportWorker
 }
 
 func (f *Factory) ApprovalsRepository() *approvals.Repository {

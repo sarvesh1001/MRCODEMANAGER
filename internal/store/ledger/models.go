@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"time"
+	"encoding/json"
 
 	"github.com/google/uuid"
 )
@@ -26,6 +27,8 @@ type StockTransaction struct {
 	GodownName      string     `json:"godown_name,omitempty"`
 	ItemID          uuid.UUID  `json:"item_id"`
 	ItemName        string     `json:"item_name,omitempty"`
+	ItemQRToken     string     `json:"item_qr_token,omitempty"`
+	ItemSKU         *string    `json:"item_sku,omitempty"`
 	TxnType         string     `json:"txn_type"`
 	Direction       string     `json:"direction"`
 	Quantity        float64    `json:"quantity"`
@@ -45,12 +48,13 @@ type StockTransaction struct {
 	DeviceTimestamp time.Time  `json:"device_timestamp"`
 	ServerTimestamp time.Time  `json:"server_timestamp"`
 	UserID          uuid.UUID  `json:"user_id"`
+	UserName        string     `json:"user_name,omitempty"`
+	UserUsername    string     `json:"user_username,omitempty"`
 	DeviceID        *string    `json:"device_id,omitempty"`
 	ReversalOf      *uuid.UUID `json:"reversal_of,omitempty"`
 	SyncStatus      string     `json:"sync_status"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
-
 type StockBalance struct {
 	CompanyID    int64      `json:"company_id"`
 	GodownID     int64      `json:"godown_id"`
@@ -105,4 +109,51 @@ type ReorderRule struct {
 	LastAlertedAt *time.Time `json:"last_alerted_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
+}
+type TransactionApprovalInfo struct {
+	ID              uuid.UUID  `json:"id"`
+	RequestType     string     `json:"request_type"`
+	Status          string     `json:"status"`
+	RequestedBy     uuid.UUID  `json:"requested_by"`
+	RequestedByName string     `json:"requested_by_name,omitempty"`
+	RequestedAt     time.Time  `json:"requested_at"`
+	ReviewedBy      *uuid.UUID `json:"reviewed_by,omitempty"`
+	ReviewedByName  *string    `json:"reviewed_by_name,omitempty"`
+	ReviewedAt      *time.Time `json:"reviewed_at,omitempty"`
+	RejectionReason *string    `json:"rejection_reason,omitempty"`
+	Notes           *string    `json:"notes,omitempty"`
+}
+
+type TransactionAuditEntry struct {
+	ID            int64           `json:"id"`
+	Action        string          `json:"action"`
+	ActorName     *string         `json:"actor_name,omitempty"`
+	ActorUsername *string         `json:"actor_username,omitempty"`
+	BeforeJSON    json.RawMessage `json:"before_json,omitempty"`
+	AfterJSON     json.RawMessage `json:"after_json,omitempty"`
+	IPAddress     *string         `json:"ip_address,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+type TransactionDetail struct {
+	Transaction  *StockTransaction        `json:"transaction"`
+	ActorRole    *string                  `json:"actor_role,omitempty"`
+	ReversedByID *uuid.UUID               `json:"reversed_by_id,omitempty"`
+	Approval     *TransactionApprovalInfo `json:"approval,omitempty"`
+	AuditTrail   []TransactionAuditEntry  `json:"audit_trail"`
+}
+
+type StockItemSearchResult struct {
+	ID                   uuid.UUID  `json:"id"`
+	Name                 string     `json:"name"`
+	ShortName            *string    `json:"short_name,omitempty"`
+	SKU                  *string    `json:"sku,omitempty"`
+	QRToken              string     `json:"qr_token"`
+	CategoryID           *uuid.UUID `json:"category_id,omitempty"`
+	CategoryName         *string    `json:"category_name,omitempty"`
+	BaseUOM              string     `json:"base_uom"`
+	IssueUOM             string     `json:"issue_uom"`
+	ConversionFactor     float64    `json:"conversion_factor"`
+	ApprovalThresholdQty *float64   `json:"approval_threshold_qty,omitempty"`
+	QtyOnHand            float64    `json:"qty_on_hand"`
 }

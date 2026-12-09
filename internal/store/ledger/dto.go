@@ -86,21 +86,32 @@ type UpsertReorderRuleRequest struct {
 	LeadTimeDays *int      `json:"lead_time_days,omitempty"`
 	AlertEnabled *bool     `json:"alert_enabled,omitempty"`
 }
+
 type ListTransactionsFilter struct {
+	GodownID          *int64
+	ItemID            *uuid.UUID
+	FilterActorUserID *uuid.UUID
+	FilterIssuedToID  *uuid.UUID
+	TxnType           string
+	BatchNo           string
+	Search            string
+	From              *time.Time
+	To                *time.Time
+	CursorTS          *time.Time
+	CursorID          *uuid.UUID
+	OwnOnly           bool
+	ActorUserID       uuid.UUID
+	OwnPersonID       *uuid.UUID
+	Limit             int
+	Offset            int
+}
+
+type StockItemSearchFilter struct {
 	GodownID    *int64
-	ItemID      *uuid.UUID
-	TxnType     string
-	BatchNo     string
+	CategoryID  *uuid.UUID
 	Search      string
-	From        *time.Time
-	To          *time.Time
-	CursorTS    *time.Time
-	CursorID    *uuid.UUID
-	OwnOnly     bool
-	ActorUserID uuid.UUID
-	OwnPersonID *uuid.UUID
+	InStockOnly bool
 	Limit       int
-	Offset      int
 }
 
 type ListTransactionsResponse struct {
