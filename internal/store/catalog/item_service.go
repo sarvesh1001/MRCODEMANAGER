@@ -50,7 +50,7 @@ func (s *ItemService) Create(ctx context.Context, req CreateItemRequest, actor a
 	if req.ItemType == "" {
 		req.ItemType = "consumable"
 	} else if !isValidItemType(req.ItemType) {
-		return nil, apperr.Validation("INVALID_ITEM_TYPE", "item_type must be consumable, raw_material, finished_good, or spare_part")
+		return nil, apperr.Validation("INVALID_ITEM_TYPE", "item_type must be consumable, raw_material, semi_finished, finished_good, or spare_part")
 	}
 	if req.ItemClass != "" && !isValidItemClass(req.ItemClass) {
 		return nil, apperr.Validation("INVALID_ITEM_CLASS", "invalid item_class")
@@ -297,7 +297,7 @@ func isValidUOM(u string) bool {
 
 func isValidItemType(t string) bool {
 	switch t {
-	case "consumable", "raw_material", "finished_good", "spare_part":
+	case "consumable", "raw_material", "semi_finished", "finished_good", "spare_part":
 		return true
 	}
 	return false

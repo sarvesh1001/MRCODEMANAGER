@@ -14,6 +14,7 @@ type ReceiveRequest struct {
 	Rate            *float64   `json:"rate,omitempty"`
 	VendorID        *uuid.UUID `json:"vendor_id,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	PhotoURL        *string    `json:"photo_url,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
@@ -28,12 +29,12 @@ type IssueRequest struct {
 	IssuedToID      *uuid.UUID `json:"issued_to_id,omitempty"`
 	BatchNo         *string    `json:"batch_no,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	PhotoURL        *string    `json:"photo_url,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
 	IssuedToName    *string    `json:"issued_to_name,omitempty"`
 	CostCenterID    *uuid.UUID `json:"cost_center_id,omitempty"`
-
 }
 
 type ReturnRequest struct {
@@ -47,10 +48,10 @@ type ReturnRequest struct {
 	ReasonCode      *string    `json:"reason_code,omitempty"`
 	BatchNo         *string    `json:"batch_no,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
 	CostCenterID    *uuid.UUID `json:"cost_center_id,omitempty"`
-
 }
 
 type AdjustRequest struct {
@@ -61,6 +62,7 @@ type AdjustRequest struct {
 	UOM             string     `json:"uom,omitempty"`
 	ReasonCode      string     `json:"reason_code"` // required by DB constraint
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	PhotoURL        *string    `json:"photo_url,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
@@ -72,11 +74,10 @@ type TransferRequest struct {
 	Quantity        float64    `json:"quantity"`
 	UOM             string     `json:"uom,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	DeviceTimestamp *time.Time `json:"device_timestamp,omitempty"`
 }
-
-
 
 type UpsertReorderRuleRequest struct {
 	ItemID       uuid.UUID `json:"item_id"`

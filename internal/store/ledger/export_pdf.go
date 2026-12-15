@@ -165,6 +165,9 @@ func renderLedgerPDF(outPath string, rows []*StockTransaction, meta ledgerPDFMet
 			if t.ReferenceNo != nil && *t.ReferenceNo != "" {
 				refParts = append(refParts, *t.ReferenceNo)
 			}
+			if t.InvoiceNo != nil && *t.InvoiceNo != "" {
+				refParts = append(refParts, "Inv:"+*t.InvoiceNo)
+			}
 			if t.ReversalOf != nil {
 				refParts = append(refParts, "REV")
 			}

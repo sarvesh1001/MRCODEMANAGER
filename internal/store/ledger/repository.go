@@ -228,20 +228,20 @@ func (r *Repository) InsertTxn(ctx context.Context, tx pgx.Tx, t StockTransactio
 			id, company_id, godown_id, item_id, txn_type, direction,
 			quantity, uom, rate, value,
 			issued_to_type, issued_to_id, issued_to_name, cost_center_id,
-			reason_code, batch_no, reference_no, photo_url, notes,
+			reason_code, batch_no, reference_no, invoice_no, photo_url, notes,
 			device_timestamp, user_id, device_id, reversal_of
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,
 			$7,$8,$9,$10,
 			$11,$12,$13,$14,
-			$15,$16,$17,$18,$19,
-			$20,$21,$22,$23
+			$15,$16,$17,$18,$19,$20,
+			$21,$22,$23,$24
 		)
 	`,
 		t.ID, t.CompanyID, t.GodownID, t.ItemID, t.TxnType, t.Direction,
 		t.Quantity, t.UOM, t.Rate, t.Value,
 		t.IssuedToType, t.IssuedToID, t.IssuedToName, t.CostCenterID,
-		t.ReasonCode, t.BatchNo, t.ReferenceNo, t.PhotoURL, t.Notes,
+		t.ReasonCode, t.BatchNo, t.ReferenceNo, t.InvoiceNo, t.PhotoURL, t.Notes,
 		t.DeviceTimestamp, t.UserID, t.DeviceID, t.ReversalOf,
 	)
 	if err != nil {
@@ -255,7 +255,7 @@ const txnSelectCols = `
 	st.txn_type, st.direction, st.quantity, st.uom, st.rate, st.value,
 	st.issued_to_type, st.issued_to_id, st.issued_to_name,
 	st.cost_center_id, cc.name,
-	st.reason_code, st.batch_no, st.reference_no, st.photo_url, st.notes,
+	st.reason_code, st.batch_no, st.reference_no, st.invoice_no, st.photo_url, st.notes,
 	st.device_timestamp, st.server_timestamp,
 	st.user_id, COALESCE(NULLIF(u.full_name, ''), u.username, ''), COALESCE(u.username, ''),
 	st.device_id, st.reversal_of, st.sync_status, st.created_at
@@ -618,8 +618,8 @@ func (r *Repository) ListTransactions(ctx context.Context, q db.DBTX, companyID 
 	}
 	if f.Search != "" {
 		where = append(where, fmt.Sprintf(
-			"(i.name ILIKE $%d OR i.qr_token ILIKE $%d OR COALESCE(i.sku,'') ILIKE $%d OR COALESCE(st.batch_no,'') ILIKE $%d OR COALESCE(st.issued_to_name,'') ILIKE $%d OR COALESCE(st.reference_no,'') ILIKE $%d OR cl.name ILIKE $%d OR COALESCE(NULLIF(u.full_name,''), u.username, '') ILIKE $%d)",
-			idx, idx, idx, idx, idx, idx, idx, idx,
+			"(i.name ILIKE $%d OR i.qr_token ILIKE $%d OR COALESCE(i.sku,'') ILIKE $%d OR COALESCE(st.batch_no,'') ILIKE $%d OR COALESCE(st.issued_to_name,'') ILIKE $%d OR COALESCE(st.reference_no,'') ILIKE $%d OR COALESCE(st.invoice_no,'') ILIKE $%d OR cl.name ILIKE $%d OR COALESCE(NULLIF(u.full_name,''), u.username, '') ILIKE $%d)",
+			idx, idx, idx, idx, idx, idx, idx, idx, idx,
 		))
 		args = append(args, "%"+f.Search+"%")
 		idx++
@@ -732,7 +732,7 @@ func scanTxn(row interface{ Scan(...any) error }) (*StockTransaction, error) {
 		&t.TxnType, &t.Direction, &t.Quantity, &t.UOM, &t.Rate, &t.Value,
 		&t.IssuedToType, &t.IssuedToID, &t.IssuedToName,
 		&t.CostCenterID, &t.CostCenterName,
-		&t.ReasonCode, &t.BatchNo, &t.ReferenceNo, &t.PhotoURL, &t.Notes,
+		&t.ReasonCode, &t.BatchNo, &t.ReferenceNo, &t.InvoiceNo, &t.PhotoURL, &t.Notes,
 		&t.DeviceTimestamp, &t.ServerTimestamp,
 		&t.UserID, &t.UserName, &t.UserUsername,
 		&t.DeviceID, &t.ReversalOf, &t.SyncStatus, &t.CreatedAt,
@@ -1064,4 +1064,17 @@ func (r *Repository) SearchStockItems(ctx context.Context, q db.DBTX, companyID 
 		out = append(out, &it)
 	}
 	return out, rows.Err()
+}
+
+func (r *Repository) GetActiveReservedQty(ctx context.Context, q db.DBTX, companyID, godownID int64, itemID uuid.UUID) (float64, error) {
+	var reserved float64
+	err := q.QueryRow(ctx, `
+		SELECT COALESCE(SUM(reserved_qty), 0)
+		FROM production_hold_allocations
+		WHERE company_id = $1 AND godown_id = $2 AND item_id = $3 AND status = 'active'
+	`, companyID, godownID, itemID).Scan(&reserved)
+	if err != nil {
+		return 0, fmt.Errorf("get active reserved qty: %w", err)
+	}
+	return reserved, nil
 }

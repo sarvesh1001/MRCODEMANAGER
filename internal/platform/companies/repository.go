@@ -352,11 +352,10 @@ func (r *Repository) CreateLocation(ctx context.Context, q db.DBTX, companyID in
 }
 
 const companySelectCols = `
-	c.id, c.company_uuid, c.name, c.slug, c.gstin, c.status, c.plan, c.trial_ends_at,
+	c.id, c.company_uuid, c.name, c.slug, c.gstin, c.status, COALESCE(c.plan, ''), c.trial_ends_at,
 	c.contact_name, c.contact_phone, c.contact_email, c.created_at, c.updated_at, c.created_by,
 	c.subscription_status, c.current_period_end
 `
-
 const companyAggregatesSQL = `
 	(SELECT count(*) FROM company_locations WHERE company_id = c.id AND active = true) AS loc_count,
 	(SELECT count(*) FROM company_roles WHERE company_id = c.id) AS role_count,
@@ -390,7 +389,7 @@ func (r *Repository) List(ctx context.Context, q db.DBTX, f ListFilter) ([]*Comp
 		f.Offset = 0
 	}
 
-	where := []string{"1=1"}
+	where := []string{"c.plan IS NOT NULL"}
 	args := []any{}
 	idx := 1
 

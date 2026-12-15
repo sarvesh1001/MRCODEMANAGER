@@ -1280,12 +1280,11 @@ func isBulkUOM(u string) bool {
 
 func isBulkItemType(t string) bool {
 	switch t {
-	case "consumable", "raw_material", "finished_good", "spare_part":
+	case "consumable", "raw_material", "semi_finished", "finished_good", "spare_part":
 		return true
 	}
 	return false
 }
-
 func isBulkItemClass(c string) bool {
 	switch c {
 	case "intensity", "cadence", "continuous", "batch", "overhead":

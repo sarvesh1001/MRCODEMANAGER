@@ -36,6 +36,7 @@ func DefaultRoles() []RoleTemplate {
 				"store.user.view", "store.user.manage",
 				"store.device.view", "store.device.revoke",
 				"store.settings.view", "store.settings.manage",
+				"store.bom.view", "store.bom.manage", "store.production.manage", "store.production.resolve",
 			},
 		},
 		{
@@ -60,6 +61,7 @@ func DefaultRoles() []RoleTemplate {
 				"store.user.view", "store.user.manage",
 				"store.device.view",
 				"store.settings.view",
+				"store.bom.view", "store.bom.manage", "store.production.manage",
 			},
 		},
 		{
@@ -76,6 +78,7 @@ func DefaultRoles() []RoleTemplate {
 				"store.reorder.view",
 				"store.item.view", "store.category.view",
 				"store.godown.view", "store.department.view",
+				"store.bom.view", "store.bom.manage", "store.production.manage",
 			},
 		},
 		{
@@ -99,6 +102,7 @@ func DefaultRoles() []RoleTemplate {
 				"store.count.create", "store.count.view_own",
 				"store.item.view", "store.category.view",
 				"store.godown.view", "store.department.view",
+				"store.bom.view", "store.production.manage",
 			},
 		},
 		{

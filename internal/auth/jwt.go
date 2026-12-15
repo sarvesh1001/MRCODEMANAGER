@@ -19,6 +19,8 @@ const (
 )
 
 type Claims struct {
+	AppCode           string `json:"app,omitempty"`
+
 	SessionType       string `json:"session_type"`
 	ActorID           string `json:"actor_id"`
 	Username          string `json:"username"`
@@ -128,6 +130,7 @@ func (s *JWTService) CreateAccessToken(in CreateAccessTokenInput) (tokenStr stri
 	return signed, jti, expiresAt, nil
 }
 
+
 func (s *JWTService) ValidateAccessToken(tokenStr string) (*Claims, error) {
 	if tokenStr == "" {
 		return nil, ErrUnauthenticated
@@ -140,7 +143,6 @@ func (s *JWTService) ValidateAccessToken(tokenStr string) (*Claims, error) {
 			return s.secret, nil
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		jwt.WithIssuer(jwtIssuer),
 		jwt.WithExpirationRequired(),
 	)
 	if err != nil || !tok.Valid {
@@ -148,9 +150,10 @@ func (s *JWTService) ValidateAccessToken(tokenStr string) (*Claims, error) {
 	}
 
 	claims, ok := tok.Claims.(*Claims)
-	if !ok {
+	if !ok || (claims.Issuer != jwtIssuer && claims.Issuer != "mbison-auth") {
 		return nil, ErrUnauthenticated
 	}
+
 	if _, err := uuid.Parse(claims.ID); err != nil {
 		return nil, ErrUnauthenticated
 	}
@@ -160,20 +163,28 @@ func (s *JWTService) ValidateAccessToken(tokenStr string) (*Claims, error) {
 	if claims.DeviceID == "" {
 		return nil, ErrUnauthenticated
 	}
+
 	switch claims.SessionType {
 	case SessionTypePlatformAdmin:
+
 	case SessionTypeCompanyUser:
+		if claims.AppCode != "" && claims.AppCode != "store" {
+			return nil, ErrUnauthenticated
+		}
 		if claims.CompanyID <= 0 {
 			return nil, ErrUnauthenticated
 		}
 		if _, err := uuid.Parse(claims.CompanyUUID); err != nil {
 			return nil, ErrUnauthenticated
 		}
+
 	default:
 		return nil, ErrUnauthenticated
 	}
+
 	return claims, nil
 }
+
 
 func ClaimsToActor(c *Claims) (Actor, error) {
 	if c == nil {

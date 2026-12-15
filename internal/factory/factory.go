@@ -29,6 +29,7 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/platform/companies"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/approvals"
+	"github.com/bhavikachhabra/mr-store-manager/internal/store/bom"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/catalog"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/ledger"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/notifications"
@@ -78,6 +79,9 @@ type Factory struct {
 	stockTakeRepo   *stocktake.Repository
 	stockTakeSvc    *stocktake.Service
 	stockTakeHdlr   *stocktake.Handler
+	bomRepo         *bom.Repository
+	bomSvc          *bom.Service
+	bomHdlr         *bom.Handler
 	productionRepo  *production.Repository
 	productionSvc   *production.Service
 	productionHdlr  *production.Handler
@@ -170,6 +174,9 @@ func verifySchema(ctx context.Context, c *db.Client) error {
 		"idempotency_keys", "audit_log", "daily_consumption", "monthly_consumption", "reorder_rules",
 		"notifications", "notification_deliveries", "approval_requests",
 		"stock_take_sessions", "stock_take_lines", "output_entries",
+		"bom_headers", "bom_inputs", "bom_co_outputs",
+		"production_holds", "production_hold_allocations",
+		"production_runs", "production_run_materials", "production_run_outputs",
 		"sync_batches", "sync_batch_items",
 		"bulk_setup_jobs", "ledger_export_jobs",
 		"plans", "subscriptions", "subscription_events",
@@ -786,6 +793,34 @@ func (f *Factory) StockTakeHandler() *stocktake.Handler {
 		f.stockTakeHdlr = stocktake.NewHandler(f.StockTakeService())
 	}
 	return f.stockTakeHdlr
+}
+
+func (f *Factory) BOMRepository() *bom.Repository {
+	if f.bomRepo == nil {
+		f.bomRepo = bom.NewRepository()
+	}
+	return f.bomRepo
+}
+
+func (f *Factory) BOMService() *bom.Service {
+	if f.bomSvc == nil {
+		f.bomSvc = bom.NewService(
+			f.db,
+			f.BOMRepository(),
+			f.LedgerService(),
+			f.NotificationsService(),
+			f.AuditService(),
+			f.log,
+		)
+	}
+	return f.bomSvc
+}
+
+func (f *Factory) BOMHandler() *bom.Handler {
+	if f.bomHdlr == nil {
+		f.bomHdlr = bom.NewHandler(f.BOMService())
+	}
+	return f.bomHdlr
 }
 
 func (f *Factory) ProductionRepository() *production.Repository {

@@ -1,8 +1,8 @@
 package ledger
 
 import (
-	"time"
 	"encoding/json"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -15,7 +15,7 @@ const (
 	TxnAdjustment  = "adjustment"
 	TxnTransferOut = "transfer_out"
 	TxnTransferIn  = "transfer_in"
-
+	TxnProductionIn = "production_in"
 	DirIn  = "in"
 	DirOut = "out"
 )
@@ -43,6 +43,7 @@ type StockTransaction struct {
 	ReasonCode      *string    `json:"reason_code,omitempty"`
 	BatchNo         *string    `json:"batch_no,omitempty"`
 	ReferenceNo     *string    `json:"reference_no,omitempty"`
+	InvoiceNo       *string    `json:"invoice_no,omitempty"`
 	PhotoURL        *string    `json:"photo_url,omitempty"`
 	Notes           *string    `json:"notes,omitempty"`
 	DeviceTimestamp time.Time  `json:"device_timestamp"`
@@ -55,6 +56,7 @@ type StockTransaction struct {
 	SyncStatus      string     `json:"sync_status"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
+
 type StockBalance struct {
 	CompanyID    int64      `json:"company_id"`
 	GodownID     int64      `json:"godown_id"`
@@ -94,6 +96,7 @@ type TransferResult struct {
 	Out *StockTransaction `json:"transfer_out"`
 	In  *StockTransaction `json:"transfer_in"`
 }
+
 type ReorderRule struct {
 	ID            uuid.UUID  `json:"id"`
 	CompanyID     int64      `json:"company_id"`
@@ -110,6 +113,7 @@ type ReorderRule struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 }
+
 type TransactionApprovalInfo struct {
 	ID              uuid.UUID  `json:"id"`
 	RequestType     string     `json:"request_type"`

@@ -37,6 +37,7 @@ type Service struct {
 	exportWakeup func()
 	log          *slog.Logger
 }
+
 func NewService(dbClient *db.Client, repo *Repository, auditSvc *audit.Service, log *slog.Logger) *Service {
 	return &Service{db: dbClient, repo: repo, audit: auditSvc, log: log}
 }
@@ -186,6 +187,7 @@ func (s *Service) stockIn(ctx context.Context, godownID int64, txnType string, r
 			IssuedToID:      req.VendorID,
 			IssuedToName:    issuedToName,
 			ReferenceNo:     trimPtr(req.ReferenceNo),
+			InvoiceNo:       trimPtr(req.InvoiceNo),
 			PhotoURL:        trimPtr(req.PhotoURL),
 			Notes:           notes,
 			DeviceTimestamp: devTS,
@@ -277,8 +279,18 @@ func (s *Service) IssueWithStatus(ctx context.Context, godownID int64, req Issue
 		if err != nil {
 			return err
 		}
+		reserved, err := s.repo.GetActiveReservedQty(ctx, tx, actor.CompanyID, godownID, item.ID)
+		if err != nil {
+			return err
+		}
+		available := snap.QtyOnHand - reserved
 		if snap.QtyOnHand+0.00001 < baseQty {
 			return ErrInsufficientStock
+		}
+		if available+0.00001 < baseQty {
+			return apperr.Conflict("STOCK_ON_HOLD",
+				fmt.Sprintf("cannot issue %.4g %s of %s: only %.4g %s available (%.4g %s is On Hold)",
+					baseQty, item.BaseUOM, item.Name, math.Max(0, available), item.BaseUOM, reserved, item.BaseUOM))
 		}
 
 		ratePtr, valPtr := resolveIssueValuation(baseQty, item)
@@ -319,6 +331,7 @@ func (s *Service) IssueWithStatus(ctx context.Context, godownID int64, req Issue
 			CostCenterID:    recipientCostCenterID,
 			BatchNo:         trimUpperPtr(req.BatchNo),
 			ReferenceNo:     trimPtr(req.ReferenceNo),
+			InvoiceNo:       trimPtr(req.InvoiceNo),
 			PhotoURL:        trimPtr(req.PhotoURL),
 			Notes:           mergeNotes(req.Notes, notesSuffix),
 			DeviceTimestamp: devTS,
@@ -374,6 +387,186 @@ func (s *Service) IssueWithStatus(ctx context.Context, godownID int64, req Issue
 		return nil
 	})
 	return out, wasDuplicate, err
+}
+
+// IssueInTx executes a stock issue inside an existing pgx.Tx (used by Production Runs).
+func (s *Service) IssueInTx(ctx context.Context, tx pgx.Tx, godownID int64, req IssueRequest, actor auth.Actor) (*StockTransaction, error) {
+	if req.ItemID == uuid.Nil {
+		return nil, apperr.Validation("MISSING_ITEM_ID", "item_id is required")
+	}
+	if req.Quantity <= 0 {
+		return nil, apperr.Validation("INVALID_QUANTITY", "quantity must be > 0")
+	}
+	if !isValidIssuedToType(req.IssuedToType) {
+		return nil, apperr.Validation("INVALID_ISSUED_TO_TYPE", "invalid issued_to_type")
+	}
+
+	godownName, err := s.repo.ValidateActiveGodown(ctx, tx, actor.CompanyID, godownID)
+	if err != nil {
+		return nil, err
+	}
+	item, err := s.repo.GetActiveItem(ctx, tx, actor.CompanyID, req.ItemID)
+	if err != nil {
+		return nil, err
+	}
+	baseQty, notesSuffix, err := convertToBaseQty(req.Quantity, req.UOM, item)
+	if err != nil {
+		return nil, err
+	}
+
+	recipientName := trimPtr(req.IssuedToName)
+	var recipientCostCenterID *uuid.UUID
+	if req.IssuedToID != nil {
+		info, err := s.repo.ResolveRecipient(ctx, tx, actor.CompanyID, req.IssuedToType, *req.IssuedToID)
+		if err != nil {
+			return nil, err
+		}
+		recipientCostCenterID = info.CostCenterID
+		if recipientName == nil && info.Name != "" {
+			recipientName = &info.Name
+		}
+	}
+	if req.CostCenterID != nil && *req.CostCenterID != uuid.Nil {
+		if err := s.repo.ValidateActiveCostCenter(ctx, tx, actor.CompanyID, *req.CostCenterID); err != nil {
+			return nil, err
+		}
+		recipientCostCenterID = req.CostCenterID
+	}
+
+	snap, err := s.repo.EnsureAndLockBalance(ctx, tx, actor.CompanyID, godownID, item.ID)
+	if err != nil {
+		return nil, err
+	}
+	reserved, err := s.repo.GetActiveReservedQty(ctx, tx, actor.CompanyID, godownID, item.ID)
+	if err != nil {
+		return nil, err
+	}
+	available := snap.QtyOnHand - reserved
+	if snap.QtyOnHand+0.00001 < baseQty {
+		return nil, ErrInsufficientStock
+	}
+	if available+0.00001 < baseQty {
+		return nil, apperr.Conflict("STOCK_ON_HOLD",
+			fmt.Sprintf("cannot issue %.4g %s of %s: only %.4g %s available (%.4g %s is On Hold)",
+				baseQty, item.BaseUOM, item.Name, math.Max(0, available), item.BaseUOM, reserved, item.BaseUOM))
+	}
+
+	ratePtr, valPtr := resolveIssueValuation(baseQty, item)
+	newQty := round4(math.Max(0, snap.QtyOnHand-baseQty))
+	newVal := snap.ValueOnHand
+	if valPtr != nil {
+		newVal = round2(math.Max(0, snap.ValueOnHand-*valPtr))
+	}
+	if newQty == 0 {
+		newVal = 0
+	}
+
+	txnID := uuid.New()
+	if err := s.repo.UpdateBalance(ctx, tx, actor.CompanyID, godownID, item.ID, newQty, newVal, txnID); err != nil {
+		return nil, err
+	}
+
+	itType := req.IssuedToType
+	var devPtr *string
+	if actor.DeviceID != "" {
+		d := actor.DeviceID
+		devPtr = &d
+	}
+
+	out, err := s.repo.InsertTxn(ctx, tx, StockTransaction{
+		ID: txnID, CompanyID: actor.CompanyID, GodownID: godownID, ItemID: item.ID,
+		TxnType: TxnIssue, Direction: DirOut, Quantity: baseQty, UOM: item.BaseUOM,
+		Rate: ratePtr, Value: valPtr, IssuedToType: &itType, IssuedToID: req.IssuedToID,
+		IssuedToName: recipientName, CostCenterID: recipientCostCenterID,
+		BatchNo: trimUpperPtr(req.BatchNo), ReferenceNo: trimPtr(req.ReferenceNo),
+		InvoiceNo: trimPtr(req.InvoiceNo), Notes: mergeNotes(req.Notes, notesSuffix),
+		DeviceTimestamp: time.Now().UTC(), UserID: actor.UserID, DeviceID: devPtr,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.repo.TouchItemLastIssued(ctx, tx, actor.CompanyID, item.ID, out.ServerTimestamp); err != nil {
+		return nil, err
+	}
+	day, monthStart, err := s.repo.GetCompanyLocalDay(ctx, tx, actor.CompanyID, out.ServerTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.UpsertConsumptionInTx(ctx, tx, ConsumptionDelta{
+		CompanyID: actor.CompanyID, Day: day, MonthStart: monthStart,
+		ItemID: item.ID, GodownID: godownID, CostCenterID: recipientCostCenterID,
+		QtyIssued: baseQty, ValueIssued: valOrZero(valPtr), UnpricedQtyIssued: unpricedOrZero(baseQty, valPtr),
+	}); err != nil {
+		return nil, err
+	}
+
+	if s.hook != nil {
+		thresh, alertOn, err := s.repo.GetEffectiveReorderThreshold(ctx, tx, actor.CompanyID, godownID, item)
+		if err == nil && alertOn && thresh > 0 && newQty <= thresh {
+			_ = s.hook.OnLowStock(ctx, tx, actor.CompanyID, godownID, godownName, item, newQty)
+		}
+	}
+	return out, nil
+}
+
+// ReceiveProductionInTx adds produced semi-finished or finished goods into stock_balance inside an existing tx.
+func (s *Service) ReceiveProductionInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	godownID int64,
+	itemID uuid.UUID,
+	baseQty float64,
+	rate *float64,
+	batchNo string,
+	notes *string,
+	actor auth.Actor,
+) (*StockTransaction, error) {
+	if baseQty <= 0 {
+		return nil, apperr.Validation("INVALID_QUANTITY", "produced quantity must be > 0")
+	}
+	item, err := s.repo.GetActiveItem(ctx, tx, actor.CompanyID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := s.repo.EnsureAndLockBalance(ctx, tx, actor.CompanyID, godownID, item.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	var ratePtr, valPtr *float64
+	newVal := snap.ValueOnHand
+	if rate != nil && *rate >= 0 {
+		r := *rate
+		v := round2(baseQty * r)
+		ratePtr = &r
+		valPtr = &v
+		newVal = round2(snap.ValueOnHand + v)
+	}
+	newQty := round4(snap.QtyOnHand + baseQty)
+	txnID := uuid.New()
+
+	if err := s.repo.UpdateBalance(ctx, tx, actor.CompanyID, godownID, item.ID, newQty, newVal, txnID); err != nil {
+		return nil, err
+	}
+
+	var devPtr *string
+	if actor.DeviceID != "" {
+		d := actor.DeviceID
+		devPtr = &d
+	}
+	bn := strings.ToUpper(strings.TrimSpace(batchNo))
+	var bnPtr *string
+	if bn != "" {
+		bnPtr = &bn
+	}
+
+	return s.repo.InsertTxn(ctx, tx, StockTransaction{
+		ID: txnID, CompanyID: actor.CompanyID, GodownID: godownID, ItemID: item.ID,
+		TxnType: TxnProductionIn, Direction: DirIn, Quantity: round4(baseQty), UOM: item.BaseUOM,
+		Rate: ratePtr, Value: valPtr, BatchNo: bnPtr, Notes: trimPtr(notes),
+		DeviceTimestamp: time.Now().UTC(), UserID: actor.UserID, DeviceID: devPtr,
+	})
 }
 
 func (s *Service) Return(ctx context.Context, godownID int64, req ReturnRequest, actor auth.Actor) (*StockTransaction, error) {
@@ -533,6 +726,7 @@ func (s *Service) ReturnWithStatus(ctx context.Context, godownID int64, req Retu
 			ReasonCode:      req.ReasonCode,
 			BatchNo:         batchPtr,
 			ReferenceNo:     trimPtr(req.ReferenceNo),
+			InvoiceNo:       trimPtr(req.InvoiceNo),
 			Notes:           mergeNotes(req.Notes, notesSuffix),
 			DeviceTimestamp: devTS,
 			UserID:          actor.UserID,
@@ -628,8 +822,18 @@ func (s *Service) AdjustWithStatus(ctx context.Context, godownID int64, req Adju
 				newVal = round2(snap.ValueOnHand + *valPtr)
 			}
 		} else {
+			reserved, err := s.repo.GetActiveReservedQty(ctx, tx, actor.CompanyID, godownID, item.ID)
+			if err != nil {
+				return err
+			}
+			available := snap.QtyOnHand - reserved
 			if snap.QtyOnHand+0.00001 < baseQty {
 				return ErrInsufficientStock
+			}
+			if available+0.00001 < baseQty {
+				return apperr.Conflict("STOCK_ON_HOLD",
+					fmt.Sprintf("cannot adjust out %.4g %s of %s: only %.4g %s available (%.4g %s is On Hold)",
+						baseQty, item.BaseUOM, item.Name, math.Max(0, available), item.BaseUOM, reserved, item.BaseUOM))
 			}
 			newQty = round4(math.Max(0, snap.QtyOnHand-baseQty))
 			newVal = snap.ValueOnHand
@@ -665,6 +869,7 @@ func (s *Service) AdjustWithStatus(ctx context.Context, godownID int64, req Adju
 			Value:           valPtr,
 			ReasonCode:      &rc,
 			ReferenceNo:     trimPtr(req.ReferenceNo),
+			InvoiceNo:       trimPtr(req.InvoiceNo),
 			PhotoURL:        trimPtr(req.PhotoURL),
 			Notes:           mergeNotes(req.Notes, notesSuffix),
 			DeviceTimestamp: devTS,
@@ -916,8 +1121,18 @@ func (s *Service) Transfer(ctx context.Context, fromGodownID int64, req Transfer
 			}
 		}
 
+		reserved, err := s.repo.GetActiveReservedQty(ctx, tx, actor.CompanyID, fromGodownID, item.ID)
+		if err != nil {
+			return err
+		}
+		available := fromSnap.QtyOnHand - reserved
 		if fromSnap.QtyOnHand+0.00001 < baseQty {
 			return ErrInsufficientStock
+		}
+		if available+0.00001 < baseQty {
+			return apperr.Conflict("STOCK_ON_HOLD",
+				fmt.Sprintf("cannot transfer %.4g %s of %s: only %.4g %s available (%.4g %s is On Hold)",
+					baseQty, item.BaseUOM, item.Name, math.Max(0, available), item.BaseUOM, reserved, item.BaseUOM))
 		}
 
 		ratePtr, valPtr := resolveIssueValuation(baseQty, item)
@@ -953,8 +1168,8 @@ func (s *Service) Transfer(ctx context.Context, fromGodownID int64, req Transfer
 		txnOut, err := s.repo.InsertTxn(ctx, tx, StockTransaction{
 			ID: outID, CompanyID: actor.CompanyID, GodownID: fromGodownID, ItemID: item.ID,
 			TxnType: TxnTransferOut, Direction: DirOut, Quantity: baseQty, UOM: item.BaseUOM,
-			Rate: ratePtr, Value: valPtr, ReferenceNo: trimPtr(req.ReferenceNo), Notes: notes,
-			DeviceTimestamp: devTS, UserID: actor.UserID, DeviceID: devPtr,
+			Rate: ratePtr, Value: valPtr, ReferenceNo: trimPtr(req.ReferenceNo), InvoiceNo: trimPtr(req.InvoiceNo),
+			Notes: notes, DeviceTimestamp: devTS, UserID: actor.UserID, DeviceID: devPtr,
 		})
 		if err != nil {
 			return err
@@ -963,8 +1178,8 @@ func (s *Service) Transfer(ctx context.Context, fromGodownID int64, req Transfer
 		txnIn, err := s.repo.InsertTxn(ctx, tx, StockTransaction{
 			ID: inID, CompanyID: actor.CompanyID, GodownID: req.ToGodownID, ItemID: item.ID,
 			TxnType: TxnTransferIn, Direction: DirIn, Quantity: baseQty, UOM: item.BaseUOM,
-			Rate: ratePtr, Value: valPtr, ReferenceNo: trimPtr(req.ReferenceNo), Notes: notes,
-			DeviceTimestamp: devTS, UserID: actor.UserID, DeviceID: devPtr,
+			Rate: ratePtr, Value: valPtr, ReferenceNo: trimPtr(req.ReferenceNo), InvoiceNo: trimPtr(req.InvoiceNo),
+			Notes: notes, DeviceTimestamp: devTS, UserID: actor.UserID, DeviceID: devPtr,
 		})
 		if err != nil {
 			return err
@@ -1070,7 +1285,7 @@ func (s *Service) ReverseInTx(
 		TxnType: TxnAdjustment, Direction: revDir, Quantity: orig.Quantity, UOM: orig.UOM,
 		Rate: orig.Rate, Value: orig.Value, IssuedToType: orig.IssuedToType, IssuedToID: orig.IssuedToID,
 		IssuedToName: orig.IssuedToName, CostCenterID: orig.CostCenterID, ReasonCode: &rc, BatchNo: orig.BatchNo,
-		ReferenceNo: orig.ReferenceNo, Notes: &note, DeviceTimestamp: time.Now().UTC(),
+		ReferenceNo: orig.ReferenceNo, InvoiceNo: orig.InvoiceNo, Notes: &note, DeviceTimestamp: time.Now().UTC(),
 		UserID: actor.UserID, DeviceID: devPtr, ReversalOf: &orig.ID,
 	})
 	if err != nil {
@@ -1219,6 +1434,7 @@ func (s *Service) SearchStockItems(ctx context.Context, companyID int64, f Stock
 	f.Search = strings.TrimSpace(f.Search)
 	return s.repo.SearchStockItems(ctx, s.db.DBTX(), companyID, f)
 }
+
 func convertToBaseQty(qty float64, uom string, item *ItemMeta) (float64, string, error) {
 	u := strings.ToLower(strings.TrimSpace(uom))
 	if u == "" || u == item.BaseUOM {
@@ -1313,6 +1529,7 @@ func isValidReasonCode(rc string) bool {
 	}
 	return false
 }
+
 func (s *Service) RemoveGodownItem(ctx context.Context, godownID int64, itemID uuid.UUID, actor auth.Actor, ip, ua string) error {
 	if itemID == uuid.Nil {
 		return apperr.Validation("MISSING_ITEM_ID", "item_id is required")
@@ -1349,8 +1566,10 @@ func (s *Service) RemoveGodownItem(ctx context.Context, godownID int64, itemID u
 		})
 	})
 }
+
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
+
 func CanSeePrices(roleName string) bool {
 	switch strings.ToLower(strings.TrimSpace(roleName)) {
 	case "owner", "admin", "supervisor":
@@ -1358,7 +1577,6 @@ func CanSeePrices(roleName string) bool {
 	}
 	return false
 }
-
 
 func (s *Service) GenerateBalancesPDF(ctx context.Context, actor auth.Actor, godownID *int64, search string, lowOnly bool) ([]byte, string, error) {
 	trimmedSearch := strings.TrimSpace(search)

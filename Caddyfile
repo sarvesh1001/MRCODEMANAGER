@@ -12,7 +12,9 @@ mbisontechnologies.com {
                 header_up X-Real-IP {http.request.header.CF-Connecting-IP}
             }
         }
-        reverse_proxy mbison-api:8085
+        handle {
+            reverse_proxy mbison-api:8085
+        }
     }
 
     handle {
@@ -23,21 +25,83 @@ mbisontechnologies.com {
 store.mbisontechnologies.com {
     encode zstd gzip
 
-    @metrics path /metrics
-    respond @metrics 403
+    @blocked path /metrics /internal/* /api/v1/internal/*
+    respond @blocked 403
+
+    @cf header CF-Connecting-IP *
+    @auth path /api/v1/auth/* /api/v1/platform/identity/*
+    handle @auth {
+        handle @cf {
+            reverse_proxy mbison-auth:8081 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
+        }
+        handle {
+            reverse_proxy mbison-auth:8081
+        }
+    }
 
     @api path /api/v1/* /healthz /readyz
     handle @api {
-        @cf header CF-Connecting-IP *
         handle @cf {
             reverse_proxy api:8080 {
                 header_up X-Real-IP {http.request.header.CF-Connecting-IP}
             }
         }
-        reverse_proxy api:8080
+        handle {
+            reverse_proxy api:8080
+        }
     }
 
     handle {
         reverse_proxy mr-store-web:3000
+    }
+}
+
+hr.mbisontechnologies.com {
+    encode zstd gzip
+
+    @blocked path /metrics /internal/* /api/v1/internal/*
+    respond @blocked 403
+
+    @cf header CF-Connecting-IP *
+    @hrplatform path /api/v1/platform/hr/*
+    handle @hrplatform {
+        handle @cf {
+            reverse_proxy hr-api:8082 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
+        }
+        handle {
+            reverse_proxy hr-api:8082
+        }
+    }
+
+    @auth path /api/v1/auth/* /api/v1/platform/*
+    handle @auth {
+        handle @cf {
+            reverse_proxy mbison-auth:8081 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
+        }
+        handle {
+            reverse_proxy mbison-auth:8081
+        }
+    }
+
+    @hrapi path /api/v1/* /iclock/* /healthz /readyz
+    handle @hrapi {
+        handle @cf {
+            reverse_proxy hr-api:8082 {
+                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+            }
+        }
+        handle {
+            reverse_proxy hr-api:8082
+        }
+    }
+
+    handle {
+        reverse_proxy hr-web:3001
     }
 }

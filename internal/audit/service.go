@@ -16,7 +16,7 @@ import (
 // Observer receives lightweight audit notifications for monitoring.
 // Implementations must not perform database queries.
 type Observer interface {
-	OnAuditLogged(action, entityType string)
+	OnAuditLogged( action, entityType string)
 }
 
 // Service is the write path (used by other domains to record audit events)

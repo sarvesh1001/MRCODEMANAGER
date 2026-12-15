@@ -15,6 +15,7 @@ import (
 	"github.com/bhavikachhabra/mr-store-manager/internal/idempotency"
 	"github.com/bhavikachhabra/mr-store-manager/internal/obs"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/approvals"
+	"github.com/bhavikachhabra/mr-store-manager/internal/store/bom"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/catalog"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/ledger"
 	"github.com/bhavikachhabra/mr-store-manager/internal/store/notifications"
@@ -109,6 +110,7 @@ func buildRouter(f *Factory) chi.Router {
 			notifications.RegisterRoutes(r, f.NotificationsHandler())
 			approvals.RegisterRoutes(r, f.ApprovalsHandler())
 			stocktake.RegisterRoutes(r, f.StockTakeHandler(), locChecker)
+			bom.RegisterRoutes(r, f.BOMHandler(), locChecker)
 			production.RegisterRoutes(r, f.ProductionHandler())
 			reports.RegisterRoutes(r, f.ReportsHandler(), locChecker)
 			storesync.RegisterRoutes(r, f.SyncHandler(), locChecker)
